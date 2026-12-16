@@ -168,7 +168,7 @@ impl AccountsState {
             site_input: mk("acc-site", "Agent 平台", "例如 Codex / Antigravity / Claude", false, cx),
             user_input: mk("acc-user", "账号", "登录邮箱或用户名", false, cx),
             pass_input: mk("acc-pass", "密码", "输入密码", true, cx),
-            totp_input: mk("acc-2fa", "2FA密钥", "选填：Base32 密钥或 otpauth:// 链接", true, cx),
+            totp_input: mk("acc-2fa", "2FA密钥", "选填：Base32 / otpauth:// / 2fa.live 链接", true, cx),
             extra_link_input: mk("acc-link", "接码链接", "选填：https://.../code?token=...", false, cx),
             provider_input: mk("acc-provider", "额度插件关联", "如 Codex / Antigravity", false, cx),
             alias_input: mk("acc-alias", "别名", "如 work（可留空自动取邮箱前缀）", false, cx),
@@ -1010,14 +1010,21 @@ impl ClipboardPopup {
         let site_raw = self.accounts.site_input.read(cx).text().trim().to_string();
         let user = self.accounts.user_input.read(cx).text().trim().to_string();
         let pass_in = self.accounts.pass_input.read(cx).text().to_string();
-        let totp_in = self.accounts.totp_input.read(cx).text().trim().to_string();
-        let extra_link = self
+        let raw_totp = self.accounts.totp_input.read(cx).text().trim().to_string();
+        let mut extra_link = self
             .accounts
             .extra_link_input
             .read(cx)
             .text()
             .trim()
             .to_string();
+        let mut totp_in = clip_core::accounts::normalize_2fa_secret(&raw_totp);
+        if totp_in.is_empty()
+            && clip_store::auth_preview::parse_totp_url(&extra_link).is_some()
+        {
+            totp_in = clip_core::accounts::normalize_2fa_secret(&extra_link);
+            extra_link.clear();
+        }
         let mut provider = self
             .accounts
             .provider_input
@@ -1870,7 +1877,7 @@ impl ClipboardPopup {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_secondary)
-                            .child("2FA 密钥或 otpauth://（选填）"),
+                            .child("2FA 密钥 / otpauth:// / 2fa.live（选填）"),
                     )
                     .child(
                         div()
@@ -2036,7 +2043,7 @@ impl ClipboardPopup {
                     .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(theme.text_muted)
-                    .child("支持 邮箱----密码----2FA----接码链接（混排 3/4 列与空行）、平台|账号|密码|2FA 等格式，自动关联到对应额度卡片。"),
+                    .child("支持 邮箱----密码----2FA（含 2fa.live/tok/...）----接码链接、平台|账号|密码|2FA 等格式，自动关联到对应额度卡片。"),
             )
             .child(
                 div()

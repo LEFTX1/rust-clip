@@ -312,6 +312,11 @@ pub fn looks_like_secret(text: &str) -> bool {
         return true;
     }
     let bytes = text.as_bytes();
+    if memchr::memchr(b':', bytes).is_some()
+        && crate::auth_preview::contains_embedded_auth_url(text)
+    {
+        return true;
+    }
     // Ultra-fast SIMD pre-filter: all secret prefixes contain '-' or '_' or start with AKIA/AIza.
     if bytes.len() < 20 {
         return false;
@@ -970,6 +975,22 @@ mod tests {
 
         let sec = detect_smart_metadata("sk-proj-abcdefghijklmnopqrstuvwxyz123456");
         assert!(sec.is_sensitive_secret);
+
+        let standalone_2fa =
+            detect_smart_metadata("https://2fa.live/tok/GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        assert!(standalone_2fa.is_sensitive_secret);
+
+        let cred_line = detect_smart_metadata(
+            "demo-user@example.test----Demo%!%Pass----https://2fa.live/tok/GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        );
+        assert!(cred_line.is_sensitive_secret);
+
+        let normal_url = detect_smart_metadata("https://github.com/LEFTX1/rust-clip");
+        assert!(!normal_url.is_sensitive_secret);
+
+        let otp_inbox =
+            detect_smart_metadata("https://otp.example.test/v1/code?token=demo_tok_1234567890");
+        assert!(!otp_inbox.is_sensitive_secret);
     }
 
     #[test]

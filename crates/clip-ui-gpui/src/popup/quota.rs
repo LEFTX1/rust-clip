@@ -641,7 +641,7 @@ impl ClipboardPopup {
                             .text_size(px(11.0))
                             .line_height(px(16.0))
                             .text_color(theme.text_muted)
-                            .child("点右上角「插件」一键安装 Codex / Antigravity 额度插件，或点「导入」批量录入 邮箱----密码----2FA----接码链接。"),
+                            .child("点右上角「插件」一键安装 Codex / Antigravity 额度插件，或点「导入」批量录入 邮箱----密码----2FA（含 2fa.live）。"),
                     )
                     .into_any_element()
             } else {

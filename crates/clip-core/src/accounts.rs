@@ -297,6 +297,7 @@ impl AccountsVault {
         let parsed: std::result::Result<Vec<AccountEntry>, _> = serde_json::from_slice(&plain);
         scrub_bytes(&mut plain);
         self.items = parsed.map_err(|_| CoreError::Other("账号库数据格式无效".into()))?;
+        normalize_legacy_entries(&mut self.items);
         Ok(())
     }
 
@@ -322,7 +323,8 @@ impl AccountsVault {
             .map_err(|_| CoreError::Other("主密码错误或当前 Windows 用户无权解密".into()))?;
         let parsed: std::result::Result<Vec<AccountEntry>, _> = serde_json::from_slice(&plain);
         scrub_bytes(&mut plain);
-        let items = parsed.map_err(|_| CoreError::Other("账号库内容损坏".into()))?;
+        let mut items = parsed.map_err(|_| CoreError::Other("账号库内容损坏".into()))?;
+        normalize_legacy_entries(&mut items);
         self.clear_key();
         self.key = Some(key);
         self.salt = Some(salt);
@@ -474,6 +476,39 @@ enum TotpAlgo {
     Sha256,
 }
 
+/// Normalizes a raw Base32 secret, `otpauth://` URI, or HTTP/HTTPS URL-wrapped TOTP link
+/// (e.g. `https://2fa.live/tok/<BASE32>`) into canonical storage format.
+pub fn normalize_2fa_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(parsed) = clip_store::auth_preview::parse_totp_url(trimmed) {
+        return parsed.to_canonical_secret();
+    }
+    trimmed.to_string()
+}
+
+fn normalize_legacy_entries(entries: &mut [AccountEntry]) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        if !entry.second.trim().is_empty() {
+            let norm = normalize_2fa_secret(&entry.second);
+            if norm != entry.second {
+                entry.second = norm;
+                changed = true;
+            }
+        }
+        if entry.second.trim().is_empty()
+            && clip_store::auth_preview::parse_totp_url(&entry.extra_link).is_some()
+        {
+            entry.second = normalize_2fa_secret(&entry.extra_link);
+            entry.extra_link.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Computes an RFC 6238 TOTP code at the specified unix timestamp.
+/// Supports raw Base32, `otpauth://` URIs, and URL-wrapped TOTP links such as `https://2fa.live/tok/<BASE32>`.
 pub fn compute_totp(secret_or_uri: &str, unix_secs: u64) -> Option<TotpCode> {
     let trimmed = secret_or_uri.trim();
     if trimmed.is_empty() {
@@ -485,7 +520,16 @@ pub fn compute_totp(secret_or_uri: &str, unix_secs: u64) -> Option<TotpCode> {
     let mut period: u64 = 30;
     let mut algo = TotpAlgo::Sha1;
 
-    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("otpauth://") {
+    if let Some(parsed) = clip_store::auth_preview::parse_totp_url(trimmed) {
+        secret_str = parsed.secret;
+        digits = parsed.digits;
+        period = parsed.period;
+        algo = match parsed.algorithm {
+            clip_store::auth_preview::TotpHashAlgo::Sha1 => TotpAlgo::Sha1,
+            clip_store::auth_preview::TotpHashAlgo::Sha256 => TotpAlgo::Sha256,
+            clip_store::auth_preview::TotpHashAlgo::Sha512 => return None,
+        };
+    } else if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("otpauth://") {
         let (_, query) = trimmed.split_once('?')?;
         let mut found_secret = None;
         for pair in query.split('&') {
@@ -1519,8 +1563,16 @@ fn looks_like_2fa_secret(v: &str) -> bool {
     if t.len() >= 10 && t[..10].eq_ignore_ascii_case("otpauth://") {
         return true;
     }
-    let clean: String = t.chars().filter(|c| !matches!(c, ' ' | '-' | '=')).collect();
+    if clip_store::auth_preview::parse_totp_url(t).is_some() {
+        return true;
+    }
+    let stripped = t.trim_end_matches('=');
+    if stripped.contains('=') {
+        return false;
+    }
+    let clean: String = stripped.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
     clean.len() >= 16
+        && !matches!(clean.len() % 8, 1 | 3 | 6)
         && clean
             .chars()
             .all(|c| c.is_ascii_alphabetic() || ('2'..='7').contains(&c))
@@ -1647,8 +1699,10 @@ pub fn parse_import_detailed(
             let first_url = row.first().is_some_and(|v| looks_like_url(v));
             let first_email = row.first().is_some_and(|v| looks_like_email(v));
             let third_is_2fa = row.get(2).is_some_and(|v| looks_like_2fa_secret(v));
-            let fourth_is_url = row.get(3).is_some_and(|v| looks_like_url(v));
-            let looks_like_user_first = first_email || third_is_2fa || fourth_is_url;
+            let fourth_is_extra_link = row.get(3).is_some_and(|v| {
+                looks_like_url(v) && clip_store::auth_preview::parse_totp_url(v).is_none()
+            });
+            let looks_like_user_first = first_email || third_is_2fa || fourth_is_extra_link;
 
             explicit_site = match layout {
                 ImportLayout::SiteUserPass2Fa => true,
@@ -1701,14 +1755,18 @@ pub fn parse_import_detailed(
                 } else {
                     default_site
                 };
-                let sec = a_col
+                let mut sec = a_col
                     .and_then(|idx| row.get(idx))
-                    .map(|s| s.trim())
-                    .unwrap_or("");
-                let link = link_col
+                    .map(|s| normalize_2fa_secret(s))
+                    .unwrap_or_default();
+                let mut link = link_col
                     .and_then(|idx| row.get(idx))
-                    .map(|s| s.trim())
-                    .unwrap_or("");
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if sec.is_empty() && clip_store::auth_preview::parse_totp_url(&link).is_some() {
+                    sec = normalize_2fa_secret(&link);
+                    link.clear();
+                }
                 let note = note_col
                     .and_then(|idx| row.get(idx))
                     .map(|s| s.trim())
@@ -1750,7 +1808,9 @@ pub fn parse_import_detailed(
                 let mut note = String::new();
 
                 if let Some(c2) = row.get(p_idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    if !explicit_site && looks_like_url(c2) {
+                    if clip_store::auth_preview::parse_totp_url(c2).is_some() {
+                        sec = normalize_2fa_secret(c2);
+                    } else if !explicit_site && looks_like_url(c2) {
                         link = c2.to_string();
                     } else {
                         if layout == ImportLayout::Auto
@@ -1762,11 +1822,13 @@ pub fn parse_import_detailed(
                                     .into(),
                             ));
                         }
-                        sec = c2.to_string();
+                        sec = normalize_2fa_secret(c2);
                     }
                 }
                 if let Some(c3) = row.get(p_idx + 2).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    if looks_like_url(c3) || link.is_empty() {
+                    if sec.is_empty() && clip_store::auth_preview::parse_totp_url(c3).is_some() {
+                        sec = normalize_2fa_secret(c3);
+                    } else if looks_like_url(c3) || link.is_empty() {
                         link = c3.to_string();
                     } else {
                         note = c3.to_string();
@@ -2424,5 +2486,82 @@ https://auth.openai.com/,bob@example.org,one\n";
         assert_eq!(rows[0].provider, "Codex");
         assert_eq!(rows[0].remaining, 68);
         assert_eq!(invalid, 1);
+    }
+
+    #[test]
+    fn imports_and_computes_url_wrapped_totp_links() {
+        let raw_b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let url_totp = format!("https://2fa.live/tok/{raw_b32}");
+
+        // 1. Live TOTP computation matches raw RFC 6238 vector byte-for-byte.
+        let expected = compute_totp(raw_b32, 59).unwrap();
+        let actual = compute_totp(&url_totp, 59).unwrap();
+        assert_eq!(actual.code, expected.code);
+        assert_eq!(actual.remaining_secs, expected.remaining_secs);
+
+        // 2. 3-column email (with hyphen) + symbol-heavy password + 2fa.live URL.
+        let line_3col = format!(
+            "demo-hyphen@example.test----Demo%!%Symbol#Pass----{url_totp}"
+        );
+        let rep = parse_import_detailed(&line_3col, None, "", false, ImportLayout::Auto).unwrap();
+        assert_eq!(rep.entries.len(), 1);
+        let entry = &rep.entries[0];
+        assert_eq!(entry.user, "demo-hyphen@example.test");
+        assert_eq!(entry.password, "Demo%!%Symbol#Pass");
+        assert_eq!(entry.second, raw_b32);
+        assert!(entry.extra_link.is_empty());
+
+        // 3. 4-column with 2fa.live + trailing inbox OTP link stays distinct from extra_link.
+        let line_4col = format!(
+            "second-demo@example.test----Pass#99----{url_totp}----https://otp.example.test/v1/code?token=demo_tok_123456"
+        );
+        let rep4 =
+            parse_import_detailed(&line_4col, None, "Codex", false, ImportLayout::Auto).unwrap();
+        assert_eq!(rep4.entries.len(), 1);
+        let e4 = &rep4.entries[0];
+        assert_eq!(e4.second, raw_b32);
+        assert_eq!(
+            e4.extra_link,
+            "https://otp.example.test/v1/code?token=demo_tok_123456"
+        );
+
+        // 4. 4-column site-first format ending with 2fa.live TOTP link.
+        let line_site = format!(
+            "Codex----third-demo@example.test----Pass#88----https://2fa.live/tok/jbswy3dpehpk3pxp/"
+        );
+        let rep_site =
+            parse_import_detailed(&line_site, None, "", false, ImportLayout::Auto).unwrap();
+        assert_eq!(rep_site.entries.len(), 1);
+        assert_eq!(rep_site.entries[0].site, "Codex");
+        assert_eq!(rep_site.entries[0].user, "third-demo@example.test");
+        assert_eq!(rep_site.entries[0].second, "JBSWY3DPEHPK3PXP");
+        assert!(rep_site.entries[0].extra_link.is_empty());
+
+        // 5. Headered CSV with 2fa.live inside extra_link column promotes cleanly.
+        let csv = format!(
+            "email,password,extra_link\ncsv-demo@example.test,Csv#Pass,{url_totp}"
+        );
+        let rep_csv = parse_import_detailed(&csv, None, "", false, ImportLayout::Auto).unwrap();
+        assert_eq!(rep_csv.entries.len(), 1);
+        assert_eq!(rep_csv.entries[0].second, raw_b32);
+        assert!(rep_csv.entries[0].extra_link.is_empty());
+
+        // 6. Legacy vault entries previously imported with URL in extra_link normalize cleanly.
+        let mut legacy = vec![AccountEntry {
+            id: "legacy-1".into(),
+            site: "Codex".into(),
+            user: "legacy@example.test".into(),
+            password: "LegacyPass".into(),
+            second: String::new(),
+            provider: "Codex".into(),
+            alias: String::new(),
+            category: "AI 开发".into(),
+            url: String::new(),
+            extra_link: url_totp,
+            note: String::new(),
+        }];
+        assert!(normalize_legacy_entries(&mut legacy));
+        assert_eq!(legacy[0].second, raw_b32);
+        assert!(legacy[0].extra_link.is_empty());
     }
 }

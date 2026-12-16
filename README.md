@@ -129,7 +129,7 @@ cargo build --release --locked -p clip-app
 ### 2. 本机账号库与 Edge / Chrome CSV 补齐
 
 - 打开「账号」页时 RustClip 自动暂停剪贴板收录，离开或锁定后立即清空内存明文（5 分钟无操作自动锁定）。
-- **批量粘贴导入**：支持 `账号----密码----2FA`、`网站|账号|密码|2FA`、Tab 表格、带中英文表头的 CSV，支持自定义分隔符与双引号转义。
+- **批量粘贴导入**：支持 `账号----密码----2FA`（兼容 Base32、`otpauth://` 与 `https://2fa.live/tok/...` 等 2FA 链接，并与尾部接码链接自动区分）、`网站|账号|密码|2FA`、Tab 表格、带中英文表头的 CSV，支持自定义分隔符与双引号转义。
 - **Edge / Chrome CSV 定向补齐**：仅匹配额度面板中已存在的完整邮箱与合法 HTTPS 登录域名（Codex 对应 OpenAI/ChatGPT，Antigravity 对应 Google），跳过空密码及密码冲突条目，不覆盖已有账号，仅读取手动选择的 `.csv` 文件（上限 8 MiB / 5,000 条）。
 
 ### 3. 自定义静态多账号额度快照（`*.quota.json`）
@@ -307,8 +307,8 @@ cargo run --release --locked -p clip-store --example visible_preview
 - **双层强加密与内存零残留**：
   - 剪贴板保险箱采用 **Windows DPAPI + ChaCha20-Poly1305** 加密；
   - 独立本机账号库（`accounts.v1`）默认由当前 Windows 用户 DPAPI 加密，开启主密码后额外叠加随机盐 **PBKDF2-HMAC-SHA256（600,000 轮）**；账号页关闭、隐藏或锁定时立即通过 `write_volatile` 清零内存中的密码与 2FA 密钥。
-- **隐私防火墙与密码管理器兼容**：内置常见密码管理器进程黑名单（KeePass / Bitwarden / 1Password / Enpass 等），遵循 Windows 隐私剪贴板标记（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`），并在历史列表中自动遮挡 `otpauth://` 链接预览。
-- **只读 MCP 严格隔离**：MCP Server 默认关闭；启用后强制屏蔽加密保险箱、彻底不接入独立账号库，并自动将命中密钥特征或 `otpauth://` 链接的文本替换为 `[REDACTED_SECRET]`。
+- **隐私防火墙与密码管理器兼容**：内置常见密码管理器进程黑名单（KeePass / Bitwarden / 1Password / Enpass 等），遵循 Windows 隐私剪贴板标记（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`），并在历史列表中自动遮挡 `otpauth://` 与 `2fa.live/tok/...` 等 2FA 链接预览（同时支持直接生成实时验证码）。
+- **只读 MCP 严格隔离**：MCP Server 默认关闭；启用后强制屏蔽加密保险箱、彻底不接入独立账号库，并自动将命中密钥特征或包含 `otpauth://` / `2fa.live/tok/...` 等 2FA 链接的凭据文本替换为 `[REDACTED_SECRET]`。
 - **仓库脱敏合规**：所有单元测试、示例与预览截图均使用 RFC 2606 合成域名与合成样本数据；`.gitignore` 严格排除数据库、加密库、额度状态缓存与浏览器 CSV 导出文件。
 
 ---
