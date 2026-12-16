@@ -1,0 +1,20 @@
+[package]
+name = "clip-ui-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+chrono.workspace = true
+clip-core.workspace = true
+clip-store.workspace = true
+clip-win32.workspace = true
+crossbeam-channel.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+parking_lot.workspace = true
+raw-window-handle.workspace = true
+tracing.workspace = true
+unicode-segmentation.workspace = true

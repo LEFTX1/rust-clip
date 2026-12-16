@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/clip-win32",
+    "crates/clip-store",
+    "crates/clip-core",
+    "crates/clip-ui-gpui",
+    "crates/clip-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/LEFTX1/rust-clip"
+description = "Native Rust + GPUI Windows Win+V clipboard manager with BLAKE3/Zstd CAS, multi-image AI Agent paste, scrolling longshot, DPAPI encrypted account vault, hot-plug quota plugins, and read-only MCP server"
+
+[workspace.dependencies]
+async-channel = "2.5"
+blake3 = "1.8"
+chacha20poly1305 = "0.11"
+chrono = { version = "0.4", features = ["serde"] }
+crossbeam-channel = "0.5"
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false }
+memchr = "2.8"
+parking_lot = "0.12"
+png = "0.18"
+raw-window-handle = "0.6"
+regex = "1.13"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-segmentation = "1.14"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+windows = "0.62"
+zstd = "0.14"
+
+clip-win32 = { path = "crates/clip-win32" }
+clip-store = { path = "crates/clip-store" }
+clip-core = { path = "crates/clip-core" }
+clip-ui-gpui = { path = "crates/clip-ui-gpui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

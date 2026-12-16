@@ -1,0 +1,45 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+*.pdb
+*.bak
+
+# Python test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime logs & databases
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+
+# Local runtime data, encrypted vaults, quota caches & credentials (NEVER commit!)
+/.rust-clip-data/
+/data/
+/accounts/
+accounts.v1
+*.v1
+*.state.json
+*.quota.json
+*.quota-plugin.json
+weekly-limits.json
+config.json
+menu.json
+.env
+.env.*
+*.csv
+*.pem
+*.key
+*.pfx
+
+# Keep synthetic documentation examples tracked
+!docs/examples/*.quota.json
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

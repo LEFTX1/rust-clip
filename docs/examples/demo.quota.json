@@ -1,0 +1,23 @@
+{
+  "provider": "DemoProvider",
+  "enabled": true,
+  "accounts": [
+    {
+      "alias": "work@example.test",
+      "plan": "Pro",
+      "is_current": true,
+      "remaining_5h": 72,
+      "remaining_1w": 64,
+      "updated": "2026-12-16T08:00:00+08:00",
+      "reset": "2026-12-16T12:00:00+08:00"
+    },
+    {
+      "alias": "backup@example.test",
+      "plan": "Plus",
+      "is_current": false,
+      "remaining_5h": 100,
+      "remaining_1w": 88,
+      "updated": "2026-12-16T08:00:00+08:00"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+[package]
+name = "clip-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clip-store.workspace = true
+clip-win32.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+windows = { workspace = true, features = ["Win32_System_DataExchange", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
