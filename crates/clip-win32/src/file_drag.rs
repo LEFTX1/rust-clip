@@ -145,6 +145,19 @@ mod tests {
             }
             ReleaseStgMedium(&mut medium);
         }
-        assert_eq!(actual, paths);
+        let canonicalize_list = |items: &[PathBuf]| -> Vec<PathBuf> {
+            items
+                .iter()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect()
+        };
+        assert!(
+            actual
+                .iter()
+                .all(|p| !p.to_string_lossy().starts_with(r"\\?\")),
+            "HDROP paths should remain Win32 shell paths without verbatim prefix: {actual:?}"
+        );
+        // Normalize Windows 8.3 short paths (e.g. RUNNER~1 on CI runners) vs shell-expanded long paths.
+        assert_eq!(canonicalize_list(&actual), canonicalize_list(paths));
     }
 }
