@@ -211,8 +211,18 @@ pub fn monitor_work_area_and_dpi(x: i32, y: i32) -> (RectI32, u32) {
     }
 }
 
+/// Logical distance from the popup's client top edge to the body of the first
+/// clipboard card (header 49 px + tabs 46 px + card header/body offset ≈ 57 px).
+const FIRST_CARD_CURSOR_Y_LOGICAL: f32 = 152.0;
+
 /// Compute a multi-monitor work-area clamped popup top-left coordinate `(x, y)`
-/// in physical screen pixels, centering the popup's middle on the anchor point.
+/// in physical screen pixels.
+///
+/// For cursor-anchored popups (`CaretSource::CursorFallback`), positions the popup
+/// horizontally centered on the cursor and vertically so the cursor lands directly
+/// over the first clipboard card (`~152` logical px below the client top edge,
+/// capped at `popup_h / 2`). Falls back to vertical centering for
+/// `CaretSource::ForegroundCenterFallback`.
 pub fn compute_popup_position(anchor: &CaretAnchor, popup_w: i32, popup_h: i32) -> (i32, i32) {
     let margin = 10;
     let work = anchor.monitor_work_area;
@@ -221,9 +231,19 @@ pub fn compute_popup_position(anchor: &CaretAnchor, popup_w: i32, popup_h: i32) 
     let max_x = (work.right - popup_w - margin).max(min_x);
     let x = (anchor.x - popup_w / 2).clamp(min_x, max_x);
 
+    let y_offset = match anchor.source {
+        CaretSource::CursorFallback => {
+            let scale = anchor.dpi.max(96) as f32 / 96.0;
+            ((FIRST_CARD_CURSOR_Y_LOGICAL * scale).round() as i32).min(popup_h.max(0) / 2)
+        }
+        CaretSource::ForegroundCenterFallback
+        | CaretSource::UiaTextPattern2
+        | CaretSource::GuiThreadInfo => popup_h.max(0) / 2,
+    };
+
     let min_y = work.top + margin;
     let max_y = (work.bottom - popup_h - margin).max(min_y);
-    let y = (anchor.y - popup_h / 2).clamp(min_y, max_y);
+    let y = (anchor.y - y_offset).clamp(min_y, max_y);
 
     (x, y)
 }
@@ -232,24 +252,64 @@ pub fn compute_popup_position(anchor: &CaretAnchor, popup_w: i32, popup_h: i32) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn popup_position_centers_middle_at_anchor() {
-        let anchor = CaretAnchor {
-            x: 960,
-            y: 540,
+    fn sample_anchor(x: i32, y: i32, dpi: u32, source: CaretSource) -> CaretAnchor {
+        let scale = dpi.max(96) as f32 / 96.0;
+        CaretAnchor {
+            x,
+            y,
             height: 20,
-            source: CaretSource::CursorFallback,
+            source,
             monitor_work_area: RectI32 {
                 left: 0,
                 top: 0,
-                right: 1920,
-                bottom: 1040,
+                right: (1920.0 * scale).round() as i32,
+                bottom: (1040.0 * scale).round() as i32,
             },
-            dpi: 96,
-        };
-        let (x, y) = compute_popup_position(&anchor, 360, 567);
-        assert_eq!(x, 960 - 180);
-        assert_eq!(y, 540 - 567 / 2);
+            dpi,
+        }
+    }
+
+    #[test]
+    fn cursor_anchor_places_pointer_on_first_card_at_default_and_tall_heights() {
+        let default_anchor = sample_anchor(960, 540, 96, CaretSource::CursorFallback);
+        assert_eq!(
+            compute_popup_position(&default_anchor, 362, 497),
+            (960 - 181, 540 - 152)
+        );
+        let tall_anchor = sample_anchor(960, 320, 96, CaretSource::CursorFallback);
+        assert_eq!(
+            compute_popup_position(&tall_anchor, 362, 760),
+            (960 - 181, 320 - 152)
+        );
+    }
+
+    #[test]
+    fn cursor_anchor_scales_with_dpi_and_respects_short_popup_cap() {
+        let anchor_150 = sample_anchor(1200, 700, 144, CaretSource::CursorFallback);
+        assert_eq!(
+            compute_popup_position(&anchor_150, 543, 746),
+            (1200 - 543 / 2, 700 - 228)
+        );
+        // Short popup clamp (<= popup_h / 2)
+        assert_eq!(
+            compute_popup_position(&anchor_150, 543, 200),
+            (1200 - 543 / 2, 700 - 100)
+        );
+
+        let anchor_200 = sample_anchor(1600, 900, 192, CaretSource::CursorFallback);
+        assert_eq!(
+            compute_popup_position(&anchor_200, 724, 994),
+            (1600 - 362, 900 - 304)
+        );
+    }
+
+    #[test]
+    fn foreground_center_fallback_keeps_vertical_centering() {
+        let anchor = sample_anchor(960, 540, 96, CaretSource::ForegroundCenterFallback);
+        assert_eq!(
+            compute_popup_position(&anchor, 362, 497),
+            (960 - 181, 540 - 497 / 2)
+        );
     }
 
     #[test]
@@ -274,11 +334,11 @@ mod tests {
                 monitor_work_area: work,
                 dpi: 96,
             };
-            let (x, y) = compute_popup_position(&anchor, 360, 567);
+            let (x, y) = compute_popup_position(&anchor, 362, 497);
             assert!(x >= work.left + 10);
-            assert!(x + 360 <= work.right - 10);
+            assert!(x + 362 <= work.right - 10);
             assert!(y >= work.top + 10);
-            assert!(y + 567 <= work.bottom - 10);
+            assert!(y + 497 <= work.bottom - 10);
         }
     }
 
