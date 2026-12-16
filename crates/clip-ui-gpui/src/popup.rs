@@ -1,4 +1,5 @@
 mod accounts;
+mod focus;
 mod menu;
 mod multiselect;
 mod preview;
@@ -10,9 +11,11 @@ mod motion;
 mod long_image;
 pub(crate) use resize::normal_size;
 mod quota;
+mod updater;
 use crate::search_input::{SearchInput, SearchQueryChanged};
 use crate::theme::Theme;
 use accounts::{AccountsPage, AccountsState};
+use focus::{HideReason, PopupFocusMachine};
 use preview::ImagePreviewState;
 use chrono::{Datelike, Local};
 use clip_core::menu::{MenuKey as Key, MenuLayout, Section};
@@ -26,10 +29,12 @@ use clip_store::{
 use multiselect::{ImageAction, MergeSeparator};
 use clip_win32::caret::{compute_popup_position, detect_caret_anchor};
 use clip_win32::dwm::{
-    configure_popup_hwnd, hide_popup_hwnd, hwnd_from_window_handle,
-    query_hwnd_screen_rect, show_popup_hwnd, trim_working_set,
+    configure_popup_hwnd, hide_popup_hwnd, hwnd_from_window_handle, query_hwnd_screen_rect,
+    restore_foreground_hwnd, show_popup_hwnd, trim_working_set,
 };
-use clip_win32::hotkey::set_outside_click_watch;
+use clip_win32::hotkey::{
+    PopupKeyAction, popup_key_receiver, set_outside_click_watch, set_popup_key_capture,
+};
 use clip_win32::policy::{
     SystemClipboardPolicyStatus, query_system_policy_status, set_autostart,
     set_user_windows_clipboard_history,
@@ -170,6 +175,7 @@ enum CardExpansion {
 enum UiBridgeMsg {
     Core(CoreEvent),
     Tray(TrayAction),
+    PopupKey(PopupKeyAction),
 }
 
 pub struct ClipboardPopup {
@@ -180,12 +186,15 @@ pub struct ClipboardPopup {
     theme: Theme,
     visible: bool,
     window_pinned: bool,
+    preview_locked: bool,
     dialog_open: bool,
     saving_images: bool,
     sweep: Option<sweep::Sweep>,
     swept: bool,
     suppress_blur_until: Option<Instant>,
     prev_window: Option<WindowSnapshot>,
+    focus: PopupFocusMachine,
+    updater: updater::UpdaterState,
 
     focus_handle: FocusHandle,
     search_input: Entity<SearchInput>,
@@ -321,8 +330,13 @@ impl ClipboardPopup {
             }
         }
 
-        let search_input =
-            cx.new(|cx| SearchInput::new("试试「昨天 截图」或「上周 微信 报价」", theme, cx));
+        let search_input = cx.new(|cx| {
+            SearchInput::new(
+                "搜关键词 / 拼音(hyjy) / 橙色 色号 / 金额 >1000 / 昨天 微信",
+                theme,
+                cx,
+            )
+        });
         let custom_sep_input = cx.new(|cx| {
             SearchInput::new_with_id(
                 "custom-sep-input",
@@ -392,24 +406,7 @@ impl ClipboardPopup {
         );
 
         let act_sub = cx.observe_window_activation(window, |this, window, cx| {
-            this.ctrl_tap_armed = false;
-            if !window.is_window_active() {
-                this.finish_window_drag(cx);
-                this.end_sweep(cx);
-            }
-            if !window.is_window_active()
-                && this.visible
-                && !this.window_pinned
-                && this.long_page.is_none()
-                && !this.dialog_open
-            {
-                if let Some(until) = this.suppress_blur_until {
-                    if Instant::now() < until {
-                        return;
-                    }
-                }
-                this.hide_popup(window, cx);
-            }
+            this.handle_window_activation_change(window, cx);
         });
 
         let bounds_sub = cx.observe_window_bounds(window, |this, _, _| {
@@ -423,10 +420,43 @@ impl ClipboardPopup {
 
         let focus_handle = cx.focus_handle();
 
+        // Whenever any RustClip SearchInput receives GPUI focus, immediately reconcile
+        // the Win32 non-activating state machine so full Chinese IME works natively.
+        let mut subscriptions = vec![
+            search_sub,
+            custom_sep_sub,
+            acc_imp_site_sub,
+            acc_imp_sep_sub,
+            acc_totp_sub,
+            act_sub,
+            bounds_sub,
+        ];
+        for inp in [
+            &search_input,
+            &custom_sep_input,
+            &accounts.site_input,
+            &accounts.user_input,
+            &accounts.pass_input,
+            &accounts.totp_input,
+            &accounts.extra_link_input,
+            &accounts.provider_input,
+            &accounts.alias_input,
+            &accounts.import_site_input,
+            &accounts.import_sep_input,
+            &accounts.master_input,
+            &accounts.master_confirm_input,
+        ] {
+            let fh = inp.read(cx).focus_handle(cx);
+            subscriptions.push(cx.on_focus_in(&fh, window, |this, window, cx| {
+                this.reconcile_focus_mode(window, cx);
+            }));
+        }
+
         // Zero-CPU idle event forwarder: bridges crossbeam channels -> async-channel -> GPUI foreground
         let (ui_tx, ui_rx) = async_channel::bounded::<UiBridgeMsg>(128);
         let core_rx = engine.events().clone();
         let tray_rx = tray.as_ref().map(|t| t.receiver().clone());
+        let key_rx = popup_key_receiver();
 
         std::thread::Builder::new()
             .name("rust-clip-ui-bridge".into())
@@ -449,13 +479,36 @@ impl ClipboardPopup {
                                     }
                                 }
                                 Err(_) => break,
+                            },
+                            recv(key_rx) -> msg => match msg {
+                                Ok(act) => {
+                                    if ui_tx.send_blocking(UiBridgeMsg::PopupKey(act)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
                 } else {
-                    while let Ok(ev) = core_rx.recv() {
-                        if ui_tx.send_blocking(UiBridgeMsg::Core(ev)).is_err() {
-                            break;
+                    loop {
+                        crossbeam_channel::select! {
+                            recv(core_rx) -> msg => match msg {
+                                Ok(ev) => {
+                                    if ui_tx.send_blocking(UiBridgeMsg::Core(ev)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            },
+                            recv(key_rx) -> msg => match msg {
+                                Ok(act) => {
+                                    if ui_tx.send_blocking(UiBridgeMsg::PopupKey(act)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
                 }
@@ -492,6 +545,7 @@ impl ClipboardPopup {
             }
         });
         let selected_order = engine.store().load_selection().unwrap_or_default();
+        let updater = updater::UpdaterState::new(engine.data_dir());
         let mut popup = Self {
             menu: MenuLayout::load(engine.data_dir()),
             editor: None,
@@ -502,12 +556,15 @@ impl ClipboardPopup {
             theme,
             visible: start_visible,
             window_pinned: false,
+            preview_locked: false,
             dialog_open: false,
             saving_images: false,
             sweep: None,
             swept: false,
             suppress_blur_until: start_visible.then(|| Instant::now() + Duration::from_millis(350)),
             prev_window: None,
+            focus: PopupFocusMachine::new(start_visible),
+            updater,
             focus_handle: focus_handle.clone(),
             search_input,
             custom_sep_input,
@@ -523,15 +580,7 @@ impl ClipboardPopup {
             list_state,
             has_more: false,
             clear_deadline: None,
-            _subscriptions: vec![
-                search_sub,
-                custom_sep_sub,
-                acc_imp_site_sub,
-                acc_imp_sep_sub,
-                acc_totp_sub,
-                act_sub,
-                bounds_sub,
-            ],
+            _subscriptions: subscriptions,
             active_tab: ActiveTab::All,
             feed_filter: FeedFilter::default(),
             filter_open: false,
@@ -595,15 +644,46 @@ impl ClipboardPopup {
             popup.sync_outside_click_watch(None);
         } else {
             set_outside_click_watch(false, None);
+            set_popup_key_capture(false);
         }
 
         popup
     }
 
+    /// Open directly on the Accounts/Quota tab for isolated visual preview examples.
+    pub fn open_accounts_preview(
+        &mut self,
+        expand_limited_plugin: Option<&str>,
+        plugins_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_locked = true;
+        self.suppress_blur_until = Some(Instant::now() + Duration::from_secs(600));
+        self.open_accounts_tab(window, cx);
+        self.accounts.quota.plugins_open = plugins_open;
+        if let Some(pid) = expand_limited_plugin {
+            if !self
+                .accounts
+                .quota
+                .expanded_limited
+                .iter()
+                .any(|x| x == pid)
+            {
+                self.accounts.quota.expanded_limited.push(pid.to_string());
+            }
+        }
+        self.sync_outside_click_watch(None);
+        self.reconcile_focus_mode(window, cx);
+        cx.notify();
+    }
+
     /// Synchronize the zero-overhead `WH_MOUSE_LL` outside-click light-dismiss sentinel
-    /// with the popup's exact physical screen rect and pin state.
+    /// and `WH_KEYBOARD_LL` non-activated navigation capture with current popup state.
     fn sync_outside_click_watch(&self, fallback_rect: Option<(i32, i32, i32, i32)>) {
-        if !self.visible || self.window_pinned || self.dialog_open || self.long_page.is_some() {
+        let snap = self.focus_snapshot();
+        set_popup_key_capture(snap.should_capture_popup_keys());
+        if !snap.should_watch_outside_click() {
             set_outside_click_watch(false, None);
             return;
         }
@@ -637,15 +717,15 @@ impl ClipboardPopup {
             UiBridgeMsg::Core(ev) => match ev {
                 CoreEvent::TogglePopup => {
                     if self.visible {
-                        self.hide_popup(window, cx);
+                        self.hide_popup_with_reason(HideReason::ReturnToTarget, window, cx);
                     } else {
                         self.show_popup_at_caret(window, cx);
                     }
                 }
                 CoreEvent::ShowPopup => self.show_popup_at_caret(window, cx),
                 CoreEvent::HidePopup => {
-                    if self.visible && !self.window_pinned {
-                        self.hide_popup(window, cx);
+                    if self.visible && !self.window_pinned && !self.preview_locked {
+                        self.hide_popup_with_reason(HideReason::ExternalDismiss, window, cx);
                     }
                 }
                 CoreEvent::HistoryChanged => {
@@ -663,10 +743,12 @@ impl ClipboardPopup {
                 } => self.set_toast(message, is_warning, cx),
                 CoreEvent::Quit => {
                     set_outside_click_watch(false, None);
+                    set_popup_key_capture(false);
                     cx.quit();
                 }
             },
             UiBridgeMsg::Tray(act) => self.handle_tray_action(act, window, cx),
+            UiBridgeMsg::PopupKey(act) => self.handle_popup_key_action(act, window, cx),
         }
     }
 
@@ -687,6 +769,7 @@ impl ClipboardPopup {
             TrayAction::ClearHotHistory => self.clear_hot_history(cx),
             TrayAction::Exit => {
                 set_outside_click_watch(false, None);
+                set_popup_key_capture(false);
                 cx.quit();
             }
         }
@@ -753,29 +836,31 @@ impl ClipboardPopup {
         self.swept = false;
         self.visible = true;
         self.ensure_quick_login_ticker(cx);
+        self.maybe_check_updates_silently(cx);
         self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(120));
+        self.reconcile_focus_mode(window, cx);
         if let Some(hwnd) = self.hwnd_raw {
             let generation = self.open_gen;
             let saved_size = self.engine.config().popup_size;
             // SetWindowPos dispatches synchronous WM_MOVE/WM_SIZE. Let GPUI release
             // its mutable borrow and discard stale requests after rapid toggles.
             cx.spawn_in(window, async move |this, cx| {
-                if this
-                    .update_in(cx, |view, _, _| view.visible && view.open_gen == generation)
-                    .ok()
-                    != Some(true)
-                {
-                    return;
-                }
+                let activate = match this.update_in(cx, |view, _, _| {
+                    (view.visible && view.open_gen == generation).then(|| view.focus.is_activated())
+                }) {
+                    Ok(Some(act)) => act,
+                    _ => return,
+                };
                 let anchor = detect_caret_anchor();
                 let (w, h) = resize::fit_size(saved_size, anchor.monitor_work_area, anchor.dpi);
                 let (x, y) = compute_popup_position(&anchor, w, h);
-                let shown = show_popup_hwnd(hwnd, x, y, w, h, true);
+                let shown = show_popup_hwnd(hwnd, x, y, w, h, activate);
                 let _ = this.update_in(cx, |view, window, cx| {
                     if shown.is_ok() {
                         view.sync_outside_click_watch(Some((x, y, x + w, y + h)));
+                        window.refresh();
                     } else {
-                        view.hide_popup(window, cx);
+                        view.hide_popup_with_reason(HideReason::ExternalDismiss, window, cx);
                     }
                 });
             })
@@ -786,14 +871,39 @@ impl ClipboardPopup {
     }
 
     fn hide_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_popup_with_reason(HideReason::ReturnToTarget, window, cx);
+    }
+
+    fn hide_popup_with_reason(
+        &mut self,
+        reason: HideReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.end_sweep(cx);
         if self.visible && self.multi_select && !self.search_open {
             let pos = self.list_state.logical_scroll_top();
             self.selection_scroll = self.items.get(pos.item_ix).map(|it| (it.id, pos));
         }
+        let focus_effects = self.focus.on_hide(reason);
         set_outside_click_watch(false, None);
+        set_popup_key_capture(false);
+        let restore_target = focus_effects
+            .restore_target_foreground
+            .then(|| {
+                self.prev_window
+                    .clone()
+                    .or_else(|| self.engine.last_external_target())
+            })
+            .flatten();
         if let Some(hwnd) = self.hwnd_raw {
             hide_popup_hwnd(hwnd);
+            if let Some(win) = restore_target {
+                let _ = restore_foreground_hwnd(win.hwnd_raw, win.pid, Some(hwnd));
+            }
+        }
+        if focus_effects.reset_gpui_focus_to_root {
+            window.focus(&self.focus_handle, cx);
         }
         self.ctrl_tap_armed = false;
         self.wheel.stop();
@@ -1138,6 +1248,7 @@ impl ClipboardPopup {
             self.refresh_list_with_cx(cx);
             window.focus(&self.focus_handle, cx);
         }
+        self.reconcile_focus_mode(window, cx);
         cx.notify();
     }
 
@@ -1482,15 +1593,8 @@ impl ClipboardPopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .prev_window
-            .clone()
-            .or_else(|| self.engine.last_external_target());
-        if !self.window_pinned {
-            self.hide_popup(window, cx);
-        } else {
-            self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(600));
-        }
+        let target = self.resolve_paste_target();
+        self.prepare_window_for_paste(target.as_ref(), window, cx);
         let engine = Arc::clone(&self.engine);
         std::thread::spawn(move || {
             if let Err(e) = engine.paste_item(item_id, target.as_ref(), transform, None) {
@@ -1508,13 +1612,9 @@ impl ClipboardPopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.prev_window.clone();
+        let target = self.resolve_paste_target();
         let snip = snip.clone();
-        if !self.window_pinned {
-            self.hide_popup(window, cx);
-        } else {
-            self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(600));
-        }
+        self.prepare_window_for_paste(target.as_ref(), window, cx);
         let engine = Arc::clone(&self.engine);
         std::thread::spawn(move || {
             if let Err(e) = engine.paste_snippet(&snip, target.as_ref()) {
@@ -1532,15 +1632,8 @@ impl ClipboardPopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .prev_window
-            .clone()
-            .or_else(|| self.engine.last_external_target());
-        if !self.window_pinned {
-            self.hide_popup(window, cx);
-        } else {
-            self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(600));
-        }
+        let target = self.resolve_paste_target();
+        self.prepare_window_for_paste(target.as_ref(), window, cx);
         std::thread::spawn(move || {
             if clip_win32::clipboard::write_plain_text(&text, true).is_ok() {
                 if let Some(win) = target.as_ref() {
@@ -1823,7 +1916,8 @@ impl ClipboardPopup {
                                 theme.text_muted
                             })
                             .child(format!("{total}")),
-                    ),
+                    )
+                    .children(self.render_header_update_badge(theme, cx)),
             )
             .child(
                 div()
@@ -1898,7 +1992,8 @@ impl ClipboardPopup {
                                     this.clear_deadline = None;
                                     this.view_gen = this.view_gen.wrapping_add(1);
                                     if this.settings_open && !menu {
-                                        this.refresh_stats()
+                                        this.refresh_stats();
+                                        this.maybe_check_updates_silently(cx);
                                     }
                                     cx.notify();
                                 }
@@ -1914,7 +2009,8 @@ impl ClipboardPopup {
             )
     }
 
-    /// Spring-animated collapsible search bar (0px height when folded, smooth 44px spring open).
+    /// Spring-animated collapsible search bar (0px height when folded, smooth spring open
+    /// with one-click semantic/time/app quick-recall chips).
     fn render_spring_search_bar(
         &self,
         window: &Window,
@@ -1926,6 +2022,14 @@ impl ClipboardPopup {
         } else {
             0.0
         };
+        let show_chips = self.active_tab != ActiveTab::Accounts;
+        let open_h = if show_chips { 72.0 } else { 44.0 };
+        let chips = if self.search_open && !self.settings_open && show_chips {
+            self.engine.store().suggest_search_chips()
+        } else {
+            Vec::new()
+        };
+        let active_tokens: Vec<&str> = self.search_query.split_whitespace().collect();
         let search_input = self.search_input.clone();
         let search_focus = search_input.clone();
         let search_focused = search_input.read(cx).focus_handle(cx).is_focused(window);
@@ -1964,10 +2068,8 @@ impl ClipboardPopup {
                             .gap(px(8.0))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |_, _, window, cx| {
-                                    if !window.is_window_active() {
-                                        window.activate_window();
-                                    }
+                                cx.listener(move |this, _, window, cx| {
+                                    this.reconcile_focus_mode(window, cx);
                                     let fh = search_focus.read(cx).focus_handle(cx);
                                     window.focus(&fh, cx);
                                     window.prevent_default();
@@ -2002,14 +2104,85 @@ impl ClipboardPopup {
                             ),
                     ),
             )
+            .when(!chips.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("search-quick-chips")
+                        .mt(px(5.0))
+                        .h(px(23.0))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.5))
+                        .children(chips.into_iter().enumerate().map(|(ix, chip)| {
+                            let query_tok = chip.query;
+                            let active = active_tokens
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(query_tok));
+                            div()
+                                .id(("search-chip", ix))
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    theme.accent_soft
+                                } else {
+                                    theme.card_bg
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    theme.border_accent
+                                } else {
+                                    theme.border
+                                })
+                                .hover(move |s| {
+                                    s.bg(if active {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.card_hover
+                                    })
+                                    .border_color(theme.border_accent)
+                                })
+                                .text_size(px(10.5))
+                                .text_color(if active {
+                                    theme.accent
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let current = this.search_input.read(cx).text().trim().to_string();
+                                    let mut parts: Vec<&str> = current.split_whitespace().collect();
+                                    let next = if let Some(pos) =
+                                        parts.iter().position(|t| t.eq_ignore_ascii_case(query_tok))
+                                    {
+                                        parts.remove(pos);
+                                        parts.join(" ")
+                                    } else if current.is_empty() {
+                                        query_tok.to_string()
+                                    } else {
+                                        format!("{current} {query_tok}")
+                                    };
+                                    this.search_input
+                                        .update(cx, |inp, cx| inp.set_text(next, window, cx));
+                                    let fh = this.search_input.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                }))
+                                .child(chip.label)
+                        })),
+                )
+            })
             .with_spring(
                 "search-fold-spring",
                 SpringAnimation::new(SpringConfig::new(840.0, 54.0, 1.0))
                     .to(AnimationPhase(target))
                     .with_epsilon(0.004),
-                |el, phase| {
+                move |el, phase| {
                     let p = phase.0.clamp(0.0, 1.0);
-                    el.h(px(p * 44.0)).opacity(p)
+                    el.h(px(p * open_h)).opacity(p)
                 },
             )
     }
@@ -3287,6 +3460,44 @@ impl ClipboardPopup {
             None
         };
 
+        let match_reasons = if self.search_open
+            && !self.search_query.trim().is_empty()
+            && !item.is_encrypted
+            && !auth
+        {
+            self.engine
+                .store()
+                .explain_match(&item, &self.search_query)
+                .into_iter()
+                .take(2)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let match_reason_row: Option<AnyElement> = (!match_reasons.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(match_reasons.into_iter().map(|reason| {
+                    let label = if reason.detail.is_empty() {
+                        reason.kind.to_string()
+                    } else {
+                        format!("{} · {}", reason.kind, compact_excerpt(&reason.detail, 18))
+                    };
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(5.0))
+                        .bg(theme.accent_soft)
+                        .text_size(px(10.0))
+                        .text_color(theme.accent)
+                        .child(label)
+                }))
+                .into_any_element()
+        });
+
         // ---- Card Shell: Layered Glass Elevation + Fluent 2 Luminous Pill Selection Bar ----
         div()
             .w_full()
@@ -3651,6 +3862,7 @@ impl ClipboardPopup {
                                     ),
                             )
                             .child(body)
+                            .when_some(match_reason_row, |el, row| el.child(row))
                             .when_some(actions_drawer, |el, d| el.child(d)),
                     ),
             )
@@ -4154,6 +4366,7 @@ impl ClipboardPopup {
                 )
                 .into_any_element();
         }
+        let updater_card = self.render_updater_card(theme, cx);
         let theme_chip = |id: &'static str, label: &'static str, mode: &'static str| {
             let active = cfg.theme_mode == mode;
             div()
@@ -4270,6 +4483,7 @@ impl ClipboardPopup {
                             )),
                     ),
             )
+            .child(updater_card)
             // Segmented Theme Mode Switcher (Dark / Light / System)
             .child(
                 div()
@@ -4556,6 +4770,7 @@ impl ClipboardPopup {
 
 impl Render for ClipboardPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_focus_mode(window, cx);
         let theme = self.theme;
         if self.visible && self.long_page.is_some() {
             return self.render_long_image(window, theme, cx);

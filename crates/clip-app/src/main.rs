@@ -8,12 +8,15 @@
 //!   rust-clip show|toggle|hide|status|stack-pop|quit   Control running instance over Named Pipe
 //!   rust-clip mcp [--allow-mcp]                        Run read-only MCP stdio server
 //!   rust-clip policy [status|disable-win|restore-win]  Inspect/toggle Windows built-in Win+V policy
+//!   rust-clip update [check|apply]                     Check GitHub for updates or pull & swap atomically
 
 use clip_core::{
-    AccountsVault, AppConfig, CoreEngine, ImportLayout, IpcCommand, compute_totp_now,
-    install_quota_plugin, load_quota_dashboard, merge_accounts, parse_import_detailed,
-    reclassify_accounts, refresh_quota_plugins, run_mcp_stdio, set_quota_plugin_enabled,
-    try_send_command_sync, uninstall_quota_plugin,
+    AccountsVault, AppConfig, ApplyUpdateOptions, CoreEngine, ImportLayout, IpcCommand,
+    UpdateInstallMethod, apply_cloud_update, check_for_updates, cleanup_stale_old_binary,
+    compute_totp_now, install_quota_plugin, load_quota_dashboard, merge_accounts,
+    parse_import_detailed, reclassify_accounts, refresh_quota_plugins, run_mcp_stdio,
+    set_quota_plugin_enabled, spawn_relaunch_after_update, try_send_command_sync,
+    uninstall_quota_plugin,
 };
 use clip_ui_gpui::run_gpui_app;
 use clip_win32::policy::{
@@ -27,11 +30,17 @@ use tracing_subscriber::EnvFilter;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut data_dir = AppConfig::default_data_dir();
+    let mut wait_pid: Option<u32> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--data-dir" && i + 1 < args.len() {
             data_dir = std::path::PathBuf::from(&args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if args[i] == "--wait-pid" && i + 1 < args.len() {
+            wait_pid = args[i + 1].parse::<u32>().ok();
             i += 2;
             continue;
         }
@@ -89,6 +98,11 @@ fn main() {
                 run_quota_cli(&data_dir, &positional[1..]);
                 return;
             }
+            "update" => {
+                clip_win32::dwm::attach_parent_console();
+                run_update_cli(&data_dir, &positional[1..]);
+                return;
+            }
             "--help" | "-h" | "help" => {
                 clip_win32::dwm::attach_parent_console();
                 print_help();
@@ -107,6 +121,23 @@ fn main() {
 
     let start_minimized = positional.iter().any(|a| a == "--minimized");
     let start_visible = positional.iter().any(|a| a == "--show") || !start_minimized;
+
+    // When relaunched right after an atomic self-update, wait briefly for the exiting old
+    // process to release the single-instance Named Pipe and file locks before cleaning `.old`.
+    if let Some(old_pid) = wait_pid {
+        tracing::info!(old_pid, "waiting for previous RustClip instance to finish exiting");
+        for _ in 0..50 {
+            if try_send_command_sync(&IpcCommand::Ping).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    // Automatically delete stale `<exe>.old` left over from a prior atomic self-update.
+    if cleanup_stale_old_binary() {
+        tracing::info!("cleaned up stale previous binary (.old)");
+    }
 
     // Single-instance check: if an instance is already alive, wake it and exit immediately!
     if let Some(resp) = try_send_command_sync(&IpcCommand::Ping) {
@@ -430,6 +461,89 @@ fn print_quota_dashboard_json(dash: &clip_core::QuotaDashboard) {
     );
 }
 
+fn run_update_cli(data_dir: &std::path::Path, args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("check");
+    match sub {
+        "check" => {
+            let use_cache = args.iter().any(|a| a == "--cached");
+            let res = check_for_updates(data_dir, !use_cache);
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            if !res.ok {
+                std::process::exit(1);
+            }
+        }
+        "apply" => {
+            let force_reinstall = args.iter().any(|a| a == "--force");
+            let no_relaunch = args.iter().any(|a| a == "--no-relaunch");
+            let mut target_exe_override: Option<std::path::PathBuf> = None;
+            let mut source_dir_override: Option<std::path::PathBuf> = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                if args[idx] == "--target-exe" && idx + 1 < args.len() {
+                    target_exe_override = Some(std::path::PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                    continue;
+                }
+                if args[idx] == "--source-dir" && idx + 1 < args.len() {
+                    source_dir_override = Some(std::path::PathBuf::from(&args[idx + 1]));
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+            }
+
+            let mut opts = ApplyUpdateOptions::new(data_dir);
+            opts.force_check = true;
+            opts.force_reinstall = force_reinstall;
+            opts.relaunch = false; // Handled below AFTER graceful IPC stop of any live daemon.
+            opts.target_exe_override = target_exe_override;
+            opts.source_dir_override = source_dir_override;
+
+            let mut res = apply_cloud_update(&opts);
+            if res.ok && res.method != UpdateInstallMethod::AlreadyUpToDate && !no_relaunch {
+                let had_daemon = try_send_command_sync(&IpcCommand::Ping)
+                    .map(|r| r.ok)
+                    .unwrap_or(false);
+                if had_daemon {
+                    let _ = try_send_command_sync(&IpcCommand::Quit);
+                    for _ in 0..30 {
+                        if try_send_command_sync(&IpcCommand::Ping).is_none() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                if !res.target_exe.is_empty() {
+                    match spawn_relaunch_after_update(
+                        std::path::Path::new(&res.target_exe),
+                        Some(data_dir),
+                        std::process::id(),
+                    ) {
+                        Ok(()) => res.relaunched = true,
+                        Err(e) => {
+                            res.message = format!(
+                                "{}（自动重启失败：{e}，请手动启动 rust-clip）",
+                                res.message
+                            );
+                        }
+                    }
+                }
+            }
+
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            if !res.ok {
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!(
+                "未知 update 子命令：{sub}（可用：check [--cached] | apply [--force] [--no-relaunch]）"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "RustClip v{} — Rust + GPUI 原生 Windows 剪贴板管理器\n\
@@ -444,7 +558,9 @@ fn print_help() {
            rust-clip mcp [--allow-mcp]      以只读 stdio 模式启动本地 MCP Server\n\
            rust-clip policy status          查看自启与 Windows 原生剪贴板策略\n\
            rust-clip policy disable-win     关闭系统原生 Win+V 历史收集\n\
-           rust-clip policy restore-win     无损还原系统原生 Win+V 历史收集",
+           rust-clip policy restore-win     无损还原系统原生 Win+V 历史收集\n\
+           rust-clip update check           检查 GitHub 最新版本 / 主干提交状态\n\
+           rust-clip update apply           拉取云端更新并原子替换当前程序（保留本地数据）",
         env!("CARGO_PKG_VERSION")
     );
 }

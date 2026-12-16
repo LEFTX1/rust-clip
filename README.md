@@ -37,7 +37,9 @@ Install https://github.com/LEFTX1/rust-clip using scripts/install.ps1, build the
 
 ## 界面预览 · Visual Preview
 
-> 以下实机截图均使用隔离的合成演示数据（`seed_demo`）直接渲染自原生 GPUI 窗口，不含任何真实剪贴板历史或个人账号信息。
+> 以下实机截图均使用完全隔离的 RFC 2606 合成演示数据（`seed_demo` / `quota_preview`）直接渲染自原生 GPUI 窗口，不含任何真实剪贴板历史或个人账号信息。
+
+### 剪贴板主浮窗 · Clipboard Popup
 
 <table>
   <tr>
@@ -48,6 +50,21 @@ Install https://github.com/LEFTX1/rust-clip using scripts/install.ps1, build the
     <td align="center" width="50%">
       <img src="docs/assets/preview-light.png" alt="RustClip Light Theme Native GPUI Popup" width="380" /><br />
       <sub><strong>☀️ 浅色自适应主题 · Light Mode</strong><br />支持暗色 / 浅色 / 跟随系统主题与 Windows 强调色自适应</sub>
+    </td>
+  </tr>
+</table>
+
+### 多账号额度面板与加密账号库 · Multi-Account Quota Monitor & Encrypted Vault
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/preview-quota-dark.png" alt="RustClip Quota Management and Account Vault Dark Mode" width="380" /><br />
+      <sub><strong>🌙 额度面板与账号库 · Dark Mode</strong><br />Codex / Antigravity 双窗（5h/1w）进度条 · 离线重置推算 · 推荐接力 · 周限折叠区</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/preview-quota-light.png" alt="RustClip Quota Management and Account Vault Light Mode" width="380" /><br />
+      <sub><strong>☀️ 额度面板与账号库 · Light Mode</strong><br />本地 DPAPI 加密凭证关联 · 动态 RFC 6238 2FA 验证码 · 一键三连装载与热插拔插件</sub>
     </td>
   </tr>
 </table>
@@ -88,22 +105,23 @@ cargo build --release --locked -p clip-app
 
 | Module · 模块 | Highlights · 核心亮点 |
 | :--- | :--- |
-| **原生 `Win+V` 浮窗与自由缩放** | 单进程常驻托盘，支持 `Win+V` 秒级唤起与光标定位、Fluent 2 Acrylic/Mica/纯色玻璃背景、暗色/浅色/跟随系统主题；四边与四角自由拖拽调尺寸（`Shift` 锁纵横比、双击右下角复位），多显示器 DPI 独立适配，多选模式临时扩高不覆盖普通窗口尺寸。 |
-| **微秒级混合存储与检索** | SQLite WAL + FTS5 `trigram` + 常驻内存倒排索引（50,000 条模拟记录常见词检索仅 **`3.37 µs`**，置顶列表 **`0.50 µs`**）；BLAKE3 + Zstd 内容寻址对象仓（CAS）自动去重，小批次复制文件后台自动快照备份（原件删除/移动后仍可恢复）。 |
+| **原生 `Win+V` 零抢焦点浮窗与自由缩放** | 单进程常驻托盘，支持 `Win+V` 秒级唤起与光标定位；采用真正 Win32 非激活浮窗（`WS_EX_NOACTIVATE` + `MA_NOACTIVATE` + `SW_SHOWNOACTIVATE`），打开浮窗、切换标签或点击卡片粘贴时**绝不抢占目标编辑器 / 浏览器 / 微信 / QQ 光标焦点**，并在非激活态下完整支持键盘导航；按 `Ctrl+F` 或点击搜索/账号/设置输入框时按需激活前台原生中文输入法（IME），`Esc` 或关闭后自动恢复 `WS_EX_NOACTIVATE` 并还回原窗口焦点。支持 Fluent 2 Acrylic/Mica/纯色玻璃背景、四边自由调尺寸（`Shift` 锁纵横比）与多显示器 DPI 独立适配。 |
+| **微秒级混合存储与人格化智能检索** | SQLite WAL + FTS5 `trigram` + 常驻内存倒排索引（50,000 条模拟记录常见词约 **`3.9 µs`**、拼音/语义实体低至 **`0.12–0.76 µs`**、置顶列表约 **`0.5–0.6 µs`**）；内置纯 Rust 简体中文拼音与首字母索引（覆盖 6,770 个汉字，支持 `hyjy`/`baoxiao`/`jt`/`wx`）、格式化工整数字与金额区间（`12800` 匹配 `¥12,800.50`、`>1000`、`100..500`、`>1.5万`）、手机尾号（`5678`）、语义实体（`代码`/`sql`/`json`/`ip`/`报错`/`金额`/`手机`/`色号`/`横图`/`4k`）、HSL 感知色系（`橙色 色号`/`暖色`）、带智能文本回退的应用别名（`设计`/`文档`/`浏览器`/`微信`）、丰富自然时间（`刚才`/`半小时内`/`今天上午`/`近3天`/`周一`）、零结果容错模糊匹配、搜索快捷筛选条与脱敏匹配原因标签。BLAKE3 + Zstd 内容寻址对象仓（CAS）自动去重并后台快照小文件。 |
 | **智能分类与临时过滤** | 内置「全部 / 账号 / 置顶 / 图片与文件 / 保险箱」，图片与文件支持 12 种细分筛选（图片、文件、文档、PDF、表格、演示、视频、音频、压缩包、代码等），支持在「全部」视图中一键临时隐藏文字/图片/文件，顶部菜单与工具栏顺序可自由定制。 |
-| **多选、划选与 AI Agent 多图直贴** | 轻按 `Ctrl`、`Ctrl+M` 或长按卡片 0.32s 进入多选，支持按住划选与滚轮连续勾选、批量编号另存为；支持将多张截图一次批量粘贴、**按住蓝色按钮整组拖拽至网页/客户端上传区**，或一键复制带引号临时路径配合文件选择器批量上传。 |
+| **多选、分阶段混排合并粘贴与依次粘贴** | 轻按 `Ctrl`、`Ctrl+M` 或长按卡片 0.32s 进入多选，支持按住划选与滚轮连续勾选、批量编号另存为；**升级分阶段异构合并粘贴（Merge Paste）与依次粘贴（Paste Stack）**，支持纯文本、多图、**文字 + 图片**、**文字 + 文件 + 图片** 任意顺序混选组合，针对 `Chromium/Edge`、`Electron/Antigravity/Codex`、`WeChat`、`QQ` 与 `Explorer` 自动适配分阶段投递策略、延迟渲染跨阶段消费同步、无焦点丢失快速粘贴以及无痕粘贴原剪贴板跨步骤保留与恢复；仍支持整组拖拽与带引号上传路径复制。 |
 | **原生滚动长截图与多图拼长图** | 内置纯 Win32 `longshot` 滚动长截图引擎与多截图智能拼长图（`Smart / Fit / Original` 重叠行特征匹配），支持引导线、交互式精确裁剪与分块 GPU 大图预览。 |
 | **加密本机账号库与动态 2FA** | 独立加密存储于 `accounts.v1`（默认 Windows DPAPI 当前用户自动解锁，可选叠加 600,000 轮 PBKDF2-HMAC-SHA256 主密码），**零常驻内存、离开即清零 RAM**；支持多格式粘贴导入、Edge/Chrome 密码 CSV 定向匹配、RFC 6238 动态 TOTP 验证码与 **仅驻留内存的 `Win+V` 顶部三合一快速登录条**。 |
 | **热插拔多账号额度插件** | 内置原生 `Codex`（`codex app-server --stdio`）与 `Antigravity`（`agy usage --json`）双窗（`5h` + `1w`）热插拔额度监控插件，并兼容自定义静态 `*.quota.json` 快照；支持周限隔离、最早解锁时间排序、手动标记周限排除与最佳接力账号推荐。 |
+| **云端版本检查与原子级自更新** | 设置页内置更新卡片、更新日志预览与顶部更新徽标（6 小时静默缓存检查 + 手动「检查更新」/「一键拉取更新」），同时提供 `rust-clip update check` / `apply` CLI 子命令；请求严格锁定 `https://api.github.com/repos/LEFTX1/rust-clip` 与 GitHub 官方下载域名（自动兼容代理），预编译包强制校验 `SHA256SUMS.txt` 与 PE 魔数后以 `.old` 原子热替换重启（启动自动清理旧 `.old`），或安全检出干净 Git/源码包编译更新并完整保留 `%LOCALAPPDATA%\rust-clip` 数据。 |
 | **智能文本变换、粘贴队列与只读 MCP** | URL 追踪参数清理、HTML → Markdown、JSON 格式化、Windows ↔ WSL 路径互转、JWT 离线解码、色卡预览；内存级连续粘贴队列（Paste Stack）；默认关闭的本地只读 MCP Server，强制隔离保险箱与独立账号库并自动脱敏敏感凭证。 |
 
 <details>
 <summary>展开详细使用说明 · Detailed Guides（AI Agent 多图粘贴 / 账号库与 CSV 导入 / 额度插件 JSON 规范 / 数据与容量策略）</summary>
 
-### 1. 在 AI Agent 对话框中批量粘贴 / 拖拽多张图片
+### 1. 在 AI Agent / 聊天框中混排合并粘贴、批量粘贴与拖拽上传
 
-- 在输入框内按 `Win + V`，单独轻按 `Ctrl`（或按 `Ctrl + M` / 长按卡片 0.32s）进入多选模式，按顺序勾选截图或图片文件；支持按住卡片上下划动连续多选/取消。
-- **批量粘贴**：点「粘贴 N 张图片」或按 `Enter`，整组图片以独立文件一次写入目标输入框；`Ctrl + C` 仅复制整组。
+- 在输入框内按 `Win + V`（默认不抢占目标编辑器或聊天框光标焦点），单独轻按 `Ctrl`（或按 `Ctrl + M` / 长按卡片 0.32s）进入多选模式，按任意顺序勾选**纯文字、多张图片、文字 + 图片或文字 + 文件 + 图片**；支持按住卡片上下划动连续多选/取消。
+- **分阶段混排合并粘贴 & 批量粘贴**：点击合并粘贴按钮或按 `Enter`，引擎自动将异构选区拆解为有序兼容阶段（连续文本保留分隔符合并、图片按目标应用自动转为单张 `PNG+CF_DIB` 或批量 `CF_HDROP`、QQ 下自动把文件确认弹窗延后到文本和图片之后），并在各阶段之间等待剪贴板延迟渲染消费与消息队列同步；`Ctrl + C` 仅复制内容。
 - **整组拖放**：若目标网页输入框仅接受单张粘贴，可按住操作栏的蓝色按钮，待显示「正在拖动 N 张」后拖入网页上传区松手（不改写当前剪贴板）。
 - **文件路径上传**：若网页拒绝拖放（如部分浏览器上传弹窗），可点「复制路径」，在网页「上传文件」弹出的 Windows 文件选择框中直接 `Ctrl + V` 并回车。
 - **拼长图与另存为**：勾选纯截图可直接拼长图并交互裁剪；点击「另存为」按勾选顺序编号保存原图。
@@ -154,28 +172,30 @@ cargo build --release --locked -p clip-app
 
 | 快捷键 / 操作 | 功能说明 |
 | :--- | :--- |
-| `Win + V` | 唤起或隐藏 RustClip 浮窗（可在设置中关闭接管） |
-| `Enter` / 单击卡片 | 恢复焦点并自动粘贴到原窗口（焦点失效时降级为仅复制） |
+| `Win + V` | 以非激活模式唤起或隐藏 RustClip 浮窗，保留当前编辑器 / 浏览器 / 聊天框光标焦点（可在设置中关闭接管） |
+| `Enter` / 单击卡片 | 零焦点丢失快速粘贴或恢复目标窗口并粘贴到原位置（支持多选分阶段混排合并；焦点失效时降级为仅复制） |
 | `Shift + Enter` | 以纯文本格式粘贴 |
 | `Ctrl` 轻按 / `Ctrl + M` | 进入或退出多选模式（也支持长按卡片 0.32s / `Ctrl + 点击`） |
-| `Ctrl + F` | 展开或收起搜索框（支持中文分词、自然时间与正则 `/.../`） |
+| `Ctrl + F` | 展开或收起搜索框并按需切换至前台原生中文 IME（支持拼音、自然时间、语义实体、数值区间与正则 `/.../`） |
 | `Ctrl + L` | 钉住当前浮窗，适合连续粘贴 |
 | `Ctrl + P` | 置顶或取消置顶当前条目 |
 | `Ctrl + C` | 复制当前选中条目或整组多选图片 |
 | `Ctrl + S` | 将当前条目加入连续粘贴队列（Paste Stack） |
-| `Ctrl + Shift + Alt + V` | 从粘贴队列按顺序弹出并粘贴下一项 |
-| `Esc` | 逐层收起子面板、预览、搜索与主浮窗 |
+| `Ctrl + Shift + Alt + V` | 从粘贴队列按顺序弹出并粘贴下一项（支持文本/图片/文件混排并完整保留无痕原剪贴板） |
+| `Esc` | 逐层收起子面板、预览与搜索框（退出输入模式时自动还回原窗口焦点并恢复 `WS_EX_NOACTIVATE`），再按隐藏主浮窗 |
 
-### 搜索过滤语法（空格分词，AND 组合）
+### 搜索过滤语法（空格分词，AND 组合，含点击式快捷筛选条与脱敏匹配原因徽标）
 
 | 搜索示例 | 匹配范围 |
 | :--- | :--- |
-| `昨天 截图` | 昨天使用过的图片记录（支持今天/昨天/前天/本周/上周/本月/上月/近7天/近30天） |
-| `上周 微信 报价` | 上周来源为 WeChat / Weixin 且包含「报价」的记录 |
-| `文件 评审` | 文件记录（支持匹配多文件列表中非首个文件的文件名） |
-| `日期:2026-12-01 项目` | 指定本地日期且包含「项目」的记录 |
-| `app:chrome 报告` | 来源进程名包含 `chrome` 且带「报告」的记录 |
-| `置顶 合同` | 已置顶条目中包含「合同」的内容（双引号 `"昨天"` 匹配字面文本） |
+| `hyjy` / `baoxiao` / `jt` / `wx` | 纯 Rust 简体中文拼音全拼与声母简拼召回（如「会议纪要」「报销」「截图」「微信」） |
+| `12800` / `>1000` / `100..500` / `>1.5万` | 格式化金额/数值归一与区间过滤（`12800` 匹配 `¥12,800.50`） |
+| `5678` / `13801005678` | 带连字符/空格的手机号归一与尾号匹配（如 `138-0100-5678`） |
+| `代码` / `sql` / `json` / `ip` / `报错` / `金额` / `手机` / `色号` / `横图` / `4k` | 语义实体与图片尺寸几何过滤（自动识别 IP/CIDR/端口、堆栈、JSON/SQL、命令、色号与图片比例） |
+| `橙色 色号` / `暖色` / `蓝色` | HSL 感知色系色号检索（匹配 `#RGB`/`#RRGGBB`/`rgb()`/`hsl()`） |
+| `设计` / `文档` / `浏览器 报告` / `app:设计` | 应用分组别名（`浏览器`/`编辑器`/`IDE`/`终端`/`微信`/`飞书`/`钉钉`/`文档`/`表格`/`设计`）：裸词同时回退匹配正文与拼音，显式 `app:`/`来源:` 严格按进程过滤 |
+| `刚才` / `半小时内` / `今天上午` / `近3天` / `周一` | 丰富自然时间过滤（亦支持 `昨天`/`上周`/`上个月`/`12-15`/`日期:2026-12-01`） |
+| `昨天 截图` / `上周 微信 报价` / `文件 评审` / `置顶 合同` | 多条件组合检索（未命中精确词时自动启用容错模糊拼写兜底；双引号 `"昨天"` 匹配字面文本） |
 
 ---
 
@@ -192,6 +212,8 @@ rust-clip stack-pop              # 弹出并粘贴 Paste Stack 下一项
 rust-clip policy status          # 查看开机自启与 Windows 原生 Win+V 策略
 rust-clip policy disable-win     # 通过 HKCU 关闭系统原生剪贴板历史（无损可恢复）
 rust-clip policy restore-win     # 无损恢复系统原生剪贴板历史
+rust-clip update check [--cached]              # 检查 GitHub 最新 Release / main 分支更新（严格 HTTPS 只读）
+rust-clip update apply [--force] [--no-relaunch] # 拉取 Release（强制校验 SHA-256）或安全重编并原子替换当前程序
 rust-clip mcp [--allow-mcp]      # 启动本地只读 MCP stdio Server
 rust-clip quit                   # 优雅退出常驻进程
 ```
@@ -215,13 +237,20 @@ rust-clip quit                   # 优雅退出常驻进程
 rust-clip/
 ├── .github/
 │   ├── workflows/ci.yml             # Windows Rust 自动化测试与 Release 编译校验 CI
+│   ├── workflows/release.yml        # v* Tag 自动构建 rust-clip-windows-x86_64.exe/.zip + SHA256SUMS.txt 并发布 Release
 │   └── CONTRIBUTING.md              # 贡献指南与脱敏测试规范
 ├── crates/
 │   ├── clip-app/                    # 单进程托盘守护进程与 CLI 入口（rust-clip）
-│   ├── clip-core/                   # 核心引擎、隐私防火墙、Paste Stack、IPC、只读 MCP、加密账号库与热插拔额度插件
+│   ├── clip-core/                   # 核心引擎、隐私防火墙、Paste Stack、IPC、只读 MCP、加密账号库与额度插件
+│   │   └── src/updater.rs           # HTTPS 仓库锁定更新检查、SHA-256 校验与 .old 原子自更新引擎
 │   ├── clip-store/                  # SQLite WAL + FTS5、内存索引、BLAKE3/Zstd CAS、文件快照、保险箱加密与文本变换
+│   │   └── src/pinyin.rs            # 纯 Rust 简体中文拼音与声母检索表（6,770 汉字零外部依赖）
 │   ├── clip-ui-gpui/                # GPUI 0.3.0 GPU 加速浮窗 UI（列表、多选、预览、长图拼接、账号库、额度面板）
-│   └── clip-win32/                  # Win32 剪贴板监听、DWM 玻璃态、热键、粘贴驱动、拖放、托盘与滚动长截图
+│   │   ├── examples/quota_preview.rs # 隔离 RFC 2606 合成数据的额度与账号库预览生成器
+│   │   └── src/popup/
+│   │       ├── focus.rs             # 非激活浮窗 / 按需 IME 激活状态机
+│   │       └── updater.rs           # 设置页云端更新卡片、更新日志预览与顶部更新徽标
+│   └── clip-win32/                  # Win32 剪贴板监听、DWM 非激活窗口、热键、分阶段粘贴驱动、拖放、托盘与长截图
 ├── docs/
 │   ├── assets/                      # logo.svg、暗色/浅色脱敏实机预览图与赞赏码
 │   ├── examples/demo.quota.json     # 静态多账号额度快照合成示例
@@ -274,7 +303,7 @@ cargo run --release --locked -p clip-store --example visible_preview
 <a id="privacy--security"></a>
 ## 隐私与安全声明 · Privacy & Security
 
-- **100% 本地优先，零遥测零云上传**：所有剪贴板历史、文件快照、对象仓与加密账号库均仅保存在本机 `%LOCALAPPDATA%\rust-clip`，不包含任何统计埋点、遥测或云端同步上传逻辑。
+- **100% 本地优先，零遥测零云上传**：所有剪贴板历史、文件快照、对象仓与加密账号库均仅保存在本机 `%LOCALAPPDATA%\rust-clip`，不包含任何统计埋点、遥测或用户数据上传逻辑；云端检查与自更新仅向固定官方仓库 `https://api.github.com/repos/LEFTX1/rust-clip` / `https://github.com/LEFTX1/rust-clip`（及 GitHub 官方发布分发域）发起只读 HTTPS GET 请求，跳转与源码拉取均强制域名与仓库白名单锁定，不携带任何剪贴板、账号或隐私凭据。
 - **双层强加密与内存零残留**：
   - 剪贴板保险箱采用 **Windows DPAPI + ChaCha20-Poly1305** 加密；
   - 独立本机账号库（`accounts.v1`）默认由当前 Windows 用户 DPAPI 加密，开启主密码后额外叠加随机盐 **PBKDF2-HMAC-SHA256（600,000 轮）**；账号页关闭、隐藏或锁定时立即通过 `write_volatile` 清零内存中的密码与 2FA 密钥。

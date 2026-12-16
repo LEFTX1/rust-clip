@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod menu;
 pub mod paste_stack;
 pub mod quota_plugins;
+pub mod updater;
 
 pub use accounts::{
     ACCOUNT_CATEGORIES, AccountEntry, AccountsVault, AgentBrowserMatch, AgentBrowserSyncReport,
@@ -30,3 +31,13 @@ pub use engine::{
 pub use ipc::{CONTROL_PIPE_NAME, IpcCommand, IpcResponse, try_send_command_sync};
 pub use mcp::{handle_mcp_request, run_mcp_stdio};
 pub use paste_stack::{PasteStack, PasteStackEntry};
+pub use updater::{
+    ApplyUpdateOptions, RELEASES_HTML_URL, REPO_HTML_URL, REPO_SLUG, SemVer, UpdateApplyResult,
+    UpdateCheckResult, UpdateInstallMethod, UpdateSource, apply_cloud_update,
+    atomic_swap_executable, check_for_updates, cleanup_stale_old_binary,
+    cleanup_stale_old_binary_for, current_app_version, is_allowed_download_url,
+    is_allowed_metadata_url, is_allowed_repo_html_url, is_newer_version, is_update_cache_stale,
+    load_cached_update_status,
+    parse_sha256sums, sha256_hex_bytes, sha256_hex_file, spawn_relaunch_after_update,
+    verify_file_sha256, verify_pe_magic,
+};

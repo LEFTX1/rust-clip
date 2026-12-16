@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x86_64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Verify Cargo.toml version matches tag (on tag push)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $tagVer = $tag.TrimStart('v', 'V')
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+            Write-Host "Tag version: $tagVer | Cargo.toml version: $cargoVer"
+            if ($cargoVer -ne $tagVer) {
+              Write-Error "Cargo.toml [workspace.package] version ($cargoVer) does not match git tag ($tag)."
+              exit 1
+            }
+          } else {
+            Write-Error "Failed to parse [workspace.package] version from Cargo.toml"
+            exit 1
+          }
+
+      - name: Run full workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build Windows x86_64 release binary
+        run: cargo build --release --locked -p clip-app
+
+      - name: Package release assets & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $builtExe = "target\release\rust-clip.exe"
+          if (-not (Test-Path $builtExe)) {
+            throw "Expected release binary not found: $builtExe"
+          }
+
+          # Sanity-check PE magic ("MZ")
+          $fs = [System.IO.File]::OpenRead((Resolve-Path $builtExe))
+          try {
+            $hdr = New-Object byte[] 2
+            $null = $fs.Read($hdr, 0, 2)
+            if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+              throw "Built binary is missing PE MZ header"
+            }
+          } finally {
+            $fs.Dispose()
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exeAsset = "dist\rust-clip-windows-x86_64.exe"
+          Copy-Item -Force $builtExe $exeAsset
+
+          # Portable zip bundle alongside standalone exe
+          $zipStage = "dist\zip-stage"
+          New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+          Copy-Item -Force $builtExe (Join-Path $zipStage "rust-clip.exe")
+          if (Test-Path "LICENSE") { Copy-Item -Force "LICENSE" $zipStage }
+          if (Test-Path "README.md") { Copy-Item -Force "README.md" $zipStage }
+          $zipAsset = "dist\rust-clip-windows-x86_64.zip"
+          Compress-Archive -Path "$zipStage\*" -DestinationPath $zipAsset -Force
+          Remove-Item -Recurse -Force $zipStage
+
+          # Generate GNU-format lowercase SHA256SUMS.txt (UTF-8 without BOM)
+          $exeHash = (Get-FileHash -Algorithm SHA256 -Path $exeAsset).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipAsset).Hash.ToLowerInvariant()
+          $sums = "$exeHash  rust-clip-windows-x86_64.exe`n$zipHash  rust-clip-windows-x86_64.zip`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "SHA256SUMS.txt"), $sums, $utf8NoBom)
+
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Extract release notes from docs/CHANGELOG.md
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v', 'V')
+          $notesPath = Join-Path (Resolve-Path "dist") "RELEASE_NOTES.md"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $extracted = ""
+
+          if (Test-Path "docs/CHANGELOG.md") {
+            $lines = Get-Content "docs/CHANGELOG.md"
+            $capture = $false
+            $buf = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $lines) {
+              if ($line -match '^##\s+') {
+                if ($capture) { break }
+                if ($line -match [regex]::Escape("[$ver]") -or $line -match [regex]::Escape($ver)) {
+                  $capture = $true
+                  continue
+                }
+              } elseif ($capture) {
+                $buf.Add($line)
+              }
+            }
+            $extracted = ($buf -join "`n").Trim()
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($extracted)) {
+            [System.IO.File]::WriteAllText($notesPath, $extracted + "`n", $utf8NoBom)
+          }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-clip-windows-x86_64
+          path: |
+            dist/rust-clip-windows-x86_64.exe
+            dist/rust-clip-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $assets = @(
+            "dist/rust-clip-windows-x86_64.exe",
+            "dist/rust-clip-windows-x86_64.zip",
+            "dist/SHA256SUMS.txt"
+          )
+
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $exists = $true
+          }
+
+          if ($exists) {
+            Write-Host "Release $tag already exists; uploading assets with --clobber..."
+            gh release upload $tag @assets --clobber
+          } else {
+            $argsList = @("release", "create", $tag) + $assets + @("--title", "RustClip $tag")
+            if (Test-Path "dist/RELEASE_NOTES.md") {
+              $argsList += @("--notes-file", "dist/RELEASE_NOTES.md")
+            } else {
+              $argsList += @("--generate-notes")
+            }
+            if ($tag -match '-(alpha|beta|rc)') {
+              $argsList += "--prerelease"
+            }
+            Write-Host "Creating GitHub Release $tag..."
+            gh @argsList
+          }

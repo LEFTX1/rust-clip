@@ -1,13 +1,15 @@
 use crate::MediaTag;
+use crate::auth_preview;
 use crate::cas::{COMPRESS_THRESHOLD, CasStore};
 use crate::crypto::{MasterKeyProtector, VaultCrypto};
 use crate::error::{Result, StoreError};
-use crate::index::HotSearchIndex;
+use crate::index::{HotSearchIndex, build_entry, entry_matches_query, explain_item_match};
 use crate::models::{
     ClipFormatRef, ClipItem, DetectedMetadata, FileSnapshotEntry, IngestItemRequest, ItemKind,
-    RetentionPolicy, SnippetRecord, StoreStats,
+    MatchReason, RetentionPolicy, SearchQuickChip, SnippetRecord, StoreStats, entity_bits,
 };
-use crate::query::ParsedQuery;
+use crate::pinyin;
+use crate::query::{ParsedQuery, default_search_chips};
 use crate::snapshot::resolve_or_materialize_files;
 use crate::transforms::detect_smart_metadata;
 use chrono::Utc;
@@ -376,15 +378,22 @@ impl ClipStore {
             ])?;
             let id = conn.last_insert_rowid();
 
-            // Index in FTS5 ONLY if NOT encrypted (strict zero-leakage invariant!)
+            // Index in FTS5 ONLY if NOT encrypted; redact sensitive/2FA secrets (strict zero-leakage invariant!)
             if !req.encrypt_in_vault {
+                let fts_preview = if is_sensitive || auth_preview::is_auth_link(&stored_preview) {
+                    auth_preview::describe(&stored_preview)
+                        .map(|d| format!("{} 2fa", d.title))
+                        .unwrap_or_default()
+                } else {
+                    stored_preview.clone()
+                };
                 let mut fts = conn.prepare_cached(
                     "INSERT INTO items_fts(rowid, preview_text, ocr_text, source_app, window_title, tags_text)
                      VALUES (?1, ?2, '', ?3, ?4, ?5)",
                 )?;
                 fts.execute(params![
                     id,
-                    &stored_preview,
+                    &fts_preview,
                     req.source_app.as_deref().unwrap_or(""),
                     req.window_title.as_deref().unwrap_or(""),
                     &tags_text,
@@ -554,6 +563,71 @@ impl ClipStore {
             .collect())
     }
 
+    /// Search clipboard history and attach concise human-readable `MatchReason` badges for each result.
+    ///
+    /// Vault & sensitive/2FA items never leak secrets into match reasons.
+    pub fn search_with_reasons(
+        &self,
+        raw_query: &str,
+        limit: usize,
+        include_vault: bool,
+        include_sensitive: bool,
+    ) -> Result<Vec<(Arc<ClipItem>, Vec<MatchReason>)>> {
+        let parsed = ParsedQuery::parse(raw_query, limit)?;
+        let items = self.page_for_query(parsed.clone(), include_vault, include_sensitive)?;
+        Ok(items
+            .into_iter()
+            .map(|item| {
+                let reasons = if parsed.is_empty_filter() {
+                    Vec::new()
+                } else {
+                    explain_item_match(&item, &parsed)
+                };
+                (item, reasons)
+            })
+            .collect())
+    }
+
+    /// Explain why an item matched `raw_query` (returns up to 2 concise badges; zero secret leakage).
+    pub fn explain_match(&self, item: &ClipItem, raw_query: &str) -> Vec<MatchReason> {
+        let Ok(parsed) = ParsedQuery::parse(raw_query, 1) else {
+            return Vec::new();
+        };
+        if parsed.is_empty_filter() {
+            return Vec::new();
+        }
+        explain_item_match(item, &parsed)
+    }
+
+    /// Return quick-filter chips tailored to the resident store (O(1) via entity counters).
+    pub fn suggest_search_chips(&self) -> Vec<SearchQuickChip> {
+        let defaults = default_search_chips();
+        let Some(ref idx) = self.hot_index else {
+            return defaults.to_vec();
+        };
+        let guard = idx.read();
+        let mut active = Vec::with_capacity(defaults.len());
+        let mut rest = Vec::new();
+        for &chip in defaults {
+            let populated = match chip.query {
+                "链接" => guard.entity_count(entity_bits::URL) > 0,
+                "代码" => guard.entity_count(entity_bits::CODE) > 0,
+                "色号" => guard.entity_count(entity_bits::COLOR) > 0,
+                "金额" => guard.entity_count(entity_bits::AMOUNT) > 0,
+                "手机" => guard.entity_count(entity_bits::PHONE) > 0,
+                "横图" => guard.entity_count(entity_bits::IMG_LANDSCAPE) > 0,
+                _ => true,
+            };
+            if populated {
+                active.push(chip);
+            } else {
+                rest.push(chip);
+            }
+        }
+        active.extend(rest);
+        active
+    }
+
     /// Search clipboard history using structured filters + `HotSearchIndex` (or SQLite FTS5 fallback).
     pub fn search(
         &self,
@@ -625,14 +699,16 @@ impl ClipStore {
             bind_values.push(Value::Integer(t));
         }
         if let Some(app) = &q.app {
-            if app == "wechat" {
-                where_clauses.push(
-                    "(LOWER(i.source_app) LIKE ? OR LOWER(i.source_app) LIKE '%weixin%')".into(),
-                );
-            } else {
-                where_clauses.push("LOWER(COALESCE(i.source_app, '')) LIKE ?".into());
+            if q.app_strict {
+                if app == "wechat" {
+                    where_clauses.push(
+                        "(LOWER(i.source_app) LIKE ? OR LOWER(i.source_app) LIKE '%weixin%')".into(),
+                    );
+                } else {
+                    where_clauses.push("LOWER(COALESCE(i.source_app, '')) LIKE ?".into());
+                }
+                bind_values.push(Value::Text(format!("%{app}%")));
             }
-            bind_values.push(Value::Text(format!("%{app}%")));
         }
         if q.media_only {
             where_clauses.push("i.kind IN ('image','files')".into());
@@ -654,16 +730,33 @@ impl ClipStore {
             bind_values.push(Value::Text(format!("%{tag}%")));
         }
 
+        // Semantic/Pinyin/numeric/app-group queries evaluate rows with the exact same engine as HotSearchIndex.
+        let needs_semantic_eval = q.required_entities != 0
+            || !q.app_groups.is_empty()
+            || (q.app.is_some() && !q.app_strict)
+            || q.color_filter.is_some()
+            || q.numeric_range.is_some()
+            || regex.is_some()
+            || q.terms.iter().any(|t| {
+                let tl = t.to_lowercase();
+                pinyin::is_pinyin_query(&tl)
+                    || tl.bytes().all(|b| b.is_ascii_digit())
+                    || tl.contains(['-', '_', ','])
+            })
+            || (include_sensitive && !q.terms.is_empty());
+
         let mut fts_terms: Vec<String> = Vec::new();
         let mut short_terms: Vec<String> = Vec::new();
-        for term in &q.terms {
-            if term.chars().count() >= 3 {
-                fts_terms.push(format!(
-                    "{{preview_text source_app window_title tags_text}} : {}",
-                    escape_fts_phrase(term)
-                ));
-            } else if !term.is_empty() {
-                short_terms.push(term.to_lowercase());
+        if !needs_semantic_eval {
+            for term in &q.terms {
+                if term.chars().count() >= 3 {
+                    fts_terms.push(format!(
+                        "{{preview_text source_app window_title tags_text}} : {}",
+                        escape_fts_phrase(term)
+                    ));
+                } else if !term.is_empty() {
+                    short_terms.push(term.to_lowercase());
+                }
             }
         }
 
@@ -674,8 +767,9 @@ impl ClipStore {
         }
 
         for st in &short_terms {
+            // Never LIKE-match raw `preview_text` of sensitive items!
             where_clauses.push(
-                "(LOWER(i.preview_text) LIKE ? OR LOWER(COALESCE(i.window_title, '')) LIKE ? OR LOWER(COALESCE(i.source_app, '')) LIKE ? OR LOWER(i.tags_text) LIKE ?)".into(),
+                "((i.is_sensitive = 0 AND LOWER(i.preview_text) LIKE ?) OR LOWER(COALESCE(i.window_title, '')) LIKE ? OR LOWER(COALESCE(i.source_app, '')) LIKE ? OR LOWER(i.tags_text) LIKE ?)".into(),
             );
             let pat = format!("%{st}%");
             for _ in 0..4 {
@@ -701,13 +795,13 @@ impl ClipStore {
             "ORDER BY i.last_used_at DESC, i.id DESC"
         };
 
-        let sql_limit = if regex.is_some() {
-            100_000i64
+        let (sql_limit, sql_offset) = if needs_semantic_eval {
+            (100_000i64, 0i64)
         } else {
-            q.limit as i64
+            (q.limit as i64, q.offset as i64)
         };
         bind_values.push(Value::Integer(sql_limit));
-        bind_values.push(Value::Integer(q.offset as i64));
+        bind_values.push(Value::Integer(sql_offset));
 
         let sql = format!(
             "SELECT
@@ -727,10 +821,17 @@ impl ClipStore {
         let rows = stmt.query_map(rusqlite::params_from_iter(bind_values.iter()), row_to_item)?;
 
         let mut results = Vec::new();
+        let mut skipped = 0usize;
         for row in rows {
             let item = row?;
-            if let Some(re) = &regex {
-                if !re.is_match(&item.preview_text) {
+            if needs_semantic_eval {
+                let entry = build_entry(item.clone());
+                if !entry_matches_query(&entry, q, include_vault, include_sensitive, regex.as_ref())
+                {
+                    continue;
+                }
+                if skipped < q.offset {
+                    skipped += 1;
                     continue;
                 }
             }
@@ -1971,5 +2072,346 @@ mod tests {
             d2.as_secs_f64() * 1000.0,
             d3.as_secs_f64() * 1000.0,
         );
+    }
+
+    #[test]
+    fn persona_recall_dev_designer_finance_forgetful_and_security() {
+        let dir = tempdir().unwrap();
+        let store = ClipStore::open(dir.path(), Some(Arc::new(MockProtector))).unwrap();
+
+        // --- A. Developers / DevOps / Data Engineers (100% synthetic RFC 5737 / RFC 2606) ---
+        let (ip_err, _) = store
+            .ingest(make_text_req(
+                "Error: ECONNREFUSED 192.0.2.10:5432 PostgreSQL connection pool timeout",
+                "WindowsTerminal.exe",
+                false,
+            ))
+            .unwrap();
+        let (sql_item, _) = store
+            .ingest(make_text_req(
+                "SELECT id, amount FROM invoices WHERE status = 'paid' LIMIT 20;",
+                "Code.exe",
+                false,
+            ))
+            .unwrap();
+        let (shell_item, _) = store
+            .ingest(make_text_req(
+                "docker compose up -d --build",
+                "msedge.exe",
+                false,
+            ))
+            .unwrap();
+        let (json_item, _) = store
+            .ingest(make_text_req(
+                r#"{"service":"billing","retries":3,"region":"ap-east"}"#,
+                "Cursor.exe",
+                false,
+            ))
+            .unwrap();
+        let (ident_item, _) = store
+            .ingest(make_text_req(
+                "fn createOrderInvoiceDTO(user_auth_token: &str) -> Result<()> {}",
+                "Antigravity.exe",
+                false,
+            ))
+            .unwrap();
+        let (uuid_item, _) = store
+            .ingest(make_text_req(
+                "request_id=550e8400-e29b-41d4-a716-446655440000",
+                "Code.exe",
+                false,
+            ))
+            .unwrap();
+        let (env_item, _) = store
+            .ingest(make_text_req(
+                "DATABASE_URL=postgres://demo@198.51.100.42:5432/app",
+                "Code.exe",
+                false,
+            ))
+            .unwrap();
+
+        // --- B. Designers / Creators ---
+        let (orange_hex, _) = store
+            .ingest(make_text_req("#D97757", "Figma.exe", false))
+            .unwrap();
+        let (blue_hsl, _) = store
+            .ingest(make_text_req("hsl(217, 91%, 60%)", "Photoshop.exe", false))
+            .unwrap();
+        let (bili_url, _) = store
+            .ingest(make_text_req(
+                "https://www.bilibili.com/video/BV1xx411c7mD",
+                "chrome.exe",
+                false,
+            ))
+            .unwrap();
+        let (xhs_url, _) = store
+            .ingest(make_text_req(
+                "https://www.xiaohongshu.com/explore/000000000000000000000001",
+                "msedge.exe",
+                false,
+            ))
+            .unwrap();
+
+        let mut img_4k_land = make_text_req("[图片 3840x2160]", "SnippingTool.exe", false);
+        img_4k_land.kind = ItemKind::Image;
+        img_4k_land.payloads = vec![NewPayloadInput {
+            format_kind: "image".into(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            width: Some(3840),
+            height: Some(2160),
+        }];
+        let (land_img, _) = store.ingest(img_4k_land).unwrap();
+
+        let mut img_long_port = make_text_req("[图片 800x3200]", "WeChat.exe", false);
+        img_long_port.kind = ItemKind::Image;
+        img_long_port.payloads = vec![NewPayloadInput {
+            format_kind: "image".into(),
+            bytes: vec![0x89, b'P', b'N', b'G', 1],
+            width: Some(800),
+            height: Some(3200),
+        }];
+        let (long_img, _) = store.ingest(img_long_port).unwrap();
+
+        // --- C. Finance / Ops / Sales / E-Commerce / HR (100% synthetic dummy numbers) ---
+        let (amount_item, _) = store
+            .ingest(make_text_req(
+                "2026年Q3季度汇总：差旅报销总金额 ¥12,800.50（含税，占比 18.5%）",
+                "EXCEL.EXE",
+                false,
+            ))
+            .unwrap();
+        let (small_amount, _) = store
+            .ingest(make_text_req("办公用品采购 ¥350.00", "Feishu.exe", false))
+            .unwrap();
+        let (phone_item, _) = store
+            .ingest(make_text_req(
+                "测试联系人 138-0100-5678 邮箱 ops@example.test",
+                "WeChat.exe",
+                false,
+            ))
+            .unwrap();
+        let (order_item, _) = store
+            .ingest(make_text_req(
+                "快递单号 SF 1029 8844 7766 已发出",
+                "DingTalk.exe",
+                false,
+            ))
+            .unwrap();
+        let (otp_sms, _) = store
+            .ingest(make_text_req(
+                "【测试平台】您的登录验证码 492817，5分钟内有效",
+                "WeChat.exe",
+                false,
+            ))
+            .unwrap();
+
+        // --- D. Forgetful / Pinyin / Long text ---
+        let (meeting_item, _) = store
+            .ingest(make_text_req(
+                "周一产品评审会议纪要：确定架构升级排期与数据迁移清单，需要同步给前端后端与测试团队，并在周五前完成灰度验收与回滚预案演练，确保零故障上线。",
+                "Obsidian.exe",
+                false,
+            ))
+            .unwrap();
+
+        // --- E. Security: Vault + 2FA otpauth + API Secret (100% synthetic) ---
+        let (vault_item, _) = store
+            .ingest(make_text_req(
+                "vault-only-secret-alpha-776655",
+                "KeePass.exe",
+                true,
+            ))
+            .unwrap();
+        let (totp_item, _) = store
+            .ingest(make_text_req(
+                "otpauth://totp/alice@example.test?secret=JBSWY3DPEHPK3PXP&issuer=DemoOffice&period=30",
+                "chrome.exe",
+                false,
+            ))
+            .unwrap();
+        let (api_key_item, _) = store
+            .ingest(make_text_req(
+                "sk-proj-syntheticTESTtoken0000000000000000",
+                "Code.exe",
+                false,
+            ))
+            .unwrap();
+
+        let ids = |q: &str| -> Vec<i64> {
+            store
+                .search(q, 50, false, true)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect()
+        };
+
+        // 1. Dev / DevOps recall
+        assert!(ids("ip").contains(&ip_err.id));
+        assert!(ids("ip").contains(&env_item.id));
+        assert!(ids("报错").contains(&ip_err.id));
+        assert!(ids("sql").contains(&sql_item.id));
+        assert!(ids("json").contains(&json_item.id));
+        assert!(ids("命令").contains(&shell_item.id));
+        // `终端` matches BOTH terminal apps (`WindowsTerminal.exe`) AND shell commands copied from Edge!
+        assert!(ids("终端").contains(&ip_err.id));
+        assert!(ids("终端").contains(&shell_item.id));
+        assert!(ids("uuid").contains(&uuid_item.id));
+        assert!(ids("550e8400e29b").contains(&uuid_item.id));
+        assert!(ids("env").contains(&env_item.id));
+        // CamelCase / snake_case normalized recall
+        assert!(ids("userauthtoken").contains(&ident_item.id));
+        assert!(ids("coid").contains(&ident_item.id));
+        // IDE app group alias
+        let ide_hits = ids("编辑器");
+        assert!(ide_hits.contains(&sql_item.id));
+        assert!(ide_hits.contains(&json_item.id));
+        assert!(ide_hits.contains(&ident_item.id));
+
+        // 2. Designer / Creator recall
+        assert_eq!(ids("橙色 色号"), vec![orange_hex.id]);
+        assert_eq!(ids("蓝色 色号"), vec![blue_hsl.id]);
+        assert!(ids("d97757").contains(&orange_hex.id));
+        assert!(ids("b站").contains(&bili_url.id));
+        assert!(ids("小红书").contains(&xhs_url.id));
+        assert!(ids("浏览器").contains(&bili_url.id));
+        assert!(ids("浏览器").contains(&xhs_url.id));
+        assert!(ids("设计").contains(&orange_hex.id));
+        assert!(ids("设计").contains(&blue_hsl.id));
+        assert_eq!(ids("横图"), vec![land_img.id]);
+        assert_eq!(ids("4k"), vec![land_img.id]);
+        assert_eq!(ids("竖图"), vec![long_img.id]);
+        assert_eq!(ids("长图"), vec![long_img.id]);
+
+        // 3. Finance / Ops / Sales / HR recall
+        assert!(ids("12800").contains(&amount_item.id));
+        assert!(ids("金额").contains(&amount_item.id));
+        assert!(ids("金额").contains(&small_amount.id));
+        assert!(ids("金额 >1000").contains(&amount_item.id));
+        assert!(!ids("金额 >1000").contains(&small_amount.id));
+        assert!(ids("100..500").contains(&small_amount.id));
+        assert!(!ids("100..500").contains(&amount_item.id));
+        assert!(ids("百分比").contains(&amount_item.id));
+        assert!(ids("5678").contains(&phone_item.id));
+        assert!(ids("13801005678").contains(&phone_item.id));
+        assert!(ids("手机").contains(&phone_item.id));
+        assert!(ids("邮箱").contains(&phone_item.id));
+        assert!(ids("单号").contains(&order_item.id));
+        assert!(ids("102988447766").contains(&order_item.id));
+        assert!(ids("表格").contains(&amount_item.id));
+        assert!(ids("飞书").contains(&small_amount.id));
+        assert!(ids("钉钉").contains(&order_item.id));
+        assert!(ids("文档").contains(&meeting_item.id));
+        assert!(ids("验证码").contains(&otp_sms.id));
+        assert!(ids("长文本").contains(&meeting_item.id));
+        assert!(ids("短文本").contains(&orange_hex.id));
+
+        // 4. Forgetful / Pinyin & Initials & Typo-tolerant fallback
+        assert!(ids("hyjy").contains(&meeting_item.id));
+        assert!(ids("huiyi").contains(&meeting_item.id));
+        assert!(ids("baoxiao").contains(&amount_item.id));
+        assert!(ids("jt").contains(&land_img.id));
+        assert!(ids("wx").contains(&phone_item.id));
+        // Typo fallback (strict 0 hits -> rescued!)
+        assert!(ids("postgrsql").contains(&ip_err.id));
+        assert!(ids("baoxaio").contains(&amount_item.id));
+        assert!(ids("2026Q3汇总").contains(&amount_item.id));
+
+        // 5. Match Reason & Quick Chips verification
+        let with_reasons = store
+            .search_with_reasons("橙色 色号", 10, false, true)
+            .unwrap();
+        assert_eq!(with_reasons.len(), 1);
+        assert!(with_reasons[0].1.iter().any(|r| r.kind == "色号" && r.detail.contains("橙色")));
+
+        let py_reasons = store.explain_match(&meeting_item, "hyjy");
+        assert!(py_reasons.iter().any(|r| r.kind == "拼音" && r.detail == "会议纪要"));
+
+        let num_reasons = store.explain_match(&amount_item, "12800");
+        assert!(num_reasons.iter().any(|r| r.kind == "数字归一"));
+
+        let tail_reasons = store.explain_match(&phone_item, "5678");
+        assert!(tail_reasons.iter().any(|r| r.kind == "尾号" && r.detail == "5678"));
+
+        let chips = store.suggest_search_chips();
+        assert!(!chips.is_empty());
+
+        // 6. STRICT SECURITY INVARIANTS (Vault + 2FA + API Secrets MUST NEVER leak!)
+        assert!(store.search("vault-only-secret", 20, true, true).unwrap().is_empty());
+        assert!(store.search("776655", 20, true, true).unwrap().is_empty());
+        assert!(store.search("JBSWY3DPEHPK3PXP", 20, true, true).unwrap().is_empty());
+        assert!(store.search("alice@example.test", 20, true, true).unwrap().is_empty());
+        assert!(store.search("/JBSWY/", 20, true, true).unwrap().is_empty());
+        assert!(store.search("syntheticTESTtoken", 20, true, true).unwrap().is_empty());
+        assert!(store.search("/sk-proj/", 20, true, true).unwrap().is_empty());
+        // Safe issuer search on 2FA works when include_sensitive=true, blocked when include_sensitive=false!
+        assert!(ids("DemoOffice").contains(&totp_item.id));
+        assert!(store.search("DemoOffice", 20, false, false).unwrap().is_empty());
+        assert!(!ids("sk-proj-syntheticTESTtoken").contains(&api_key_item.id));
+
+        // Match reasons NEVER leak Vault or 2FA secrets!
+        let totp_reasons = store.explain_match(&totp_item, "DemoOffice");
+        let totp_debug = format!("{totp_reasons:?}");
+        assert!(!totp_debug.contains("JBSWY"));
+        assert!(!totp_debug.contains("alice@example.test"));
+        let vault_reasons = store.explain_match(&vault_item, "vault:true");
+        assert!(!format!("{vault_reasons:?}").contains("776655"));
+        let api_reasons = store.explain_match(&api_key_item, "app:code");
+        assert!(!format!("{api_reasons:?}").contains("syntheticTESTtoken"));
+
+        // 7. Readonly SQLite fallback parity & security
+        let ro = ClipStore::open_readonly(dir.path()).unwrap();
+        assert!(ro.search("hyjy", 20, false, true).unwrap().iter().any(|i| i.id == meeting_item.id));
+        assert!(ro.search("12800", 20, false, true).unwrap().iter().any(|i| i.id == amount_item.id));
+        assert!(ro.search("橙色 色号", 20, false, true).unwrap().iter().any(|i| i.id == orange_hex.id));
+        assert!(ro.search("金额 >1000", 20, false, true).unwrap().iter().any(|i| i.id == amount_item.id));
+        assert!(ro.search("JBSWY3DPEHPK3PXP", 20, true, true).unwrap().is_empty());
+        assert!(ro.search("alice@example.test", 20, true, true).unwrap().is_empty());
+        assert!(ro.search("syntheticTESTtoken", 20, true, true).unwrap().is_empty());
+
+        // 8. Bare app-alias text fallback vs strict `app:` filter (live seed_demo regression guard!)
+        let (design_review, _) = store
+            .ingest(make_text_req(
+                "周五 14:30 设计评审，请带上最新的交互原型和测试报告。",
+                "WeChat.exe",
+                false,
+            ))
+            .unwrap();
+        let (api_doc_note, _) = store
+            .ingest(make_text_req(
+                "更新后的支付接口文档与报价表格说明（发我微信确认）",
+                "chrome.exe",
+                false,
+            ))
+            .unwrap();
+
+        // Bare "设计" / "设计 评审" / "微信 设计 评审" match BOTH Figma items AND WeChat text mentioning "设计"!
+        assert!(ids("设计").contains(&design_review.id));
+        assert!(ids("设计").contains(&orange_hex.id));
+        assert_eq!(ids("设计 评审"), vec![design_review.id]);
+        assert_eq!(ids("微信 设计 评审"), vec![design_review.id]);
+        // Bare "接口 文档" / "报价 表格" / "浏览器 接口 文档" / bare "微信" match text mentioning them too!
+        assert_eq!(ids("接口 文档"), vec![api_doc_note.id]);
+        assert_eq!(ids("报价 表格"), vec![api_doc_note.id]);
+        assert_eq!(ids("浏览器 接口 文档"), vec![api_doc_note.id]);
+        assert!(ids("微信").contains(&api_doc_note.id));
+        // Explicit `app:设计` and `来源:微信` remain STRICT app-only filters!
+        assert!(!ids("app:设计").contains(&design_review.id));
+        assert!(ids("app:设计").contains(&orange_hex.id));
+        assert!(!ids("来源:微信").contains(&api_doc_note.id));
+        assert!(ids("来源:微信").contains(&design_review.id));
+
+        // Accurate MatchReason: text fallback reports "文本 · 设计" (NOT false "应用 · WeChat.exe"!), while Figma reports "应用 · 设计 · Figma.exe"!
+        let review_reasons = store.explain_match(&design_review, "设计");
+        assert!(review_reasons.iter().any(|r| r.kind == "文本" && r.detail == "设计"));
+        assert!(!review_reasons.iter().any(|r| r.kind == "应用"));
+        let figma_reasons = store.explain_match(&orange_hex, "设计");
+        assert!(figma_reasons.iter().any(|r| r.kind == "应用" && r.detail.contains("Figma.exe")));
+
+        // Readonly SQLite parity for bare app-alias text fallback & strict app filter
+        let ro2 = ClipStore::open_readonly(dir.path()).unwrap();
+        assert!(ro2.search("设计 评审", 20, false, true).unwrap().iter().any(|i| i.id == design_review.id));
+        assert!(ro2.search("接口 文档", 20, false, true).unwrap().iter().any(|i| i.id == api_doc_note.id));
+        assert!(!ro2.search("app:设计", 20, false, true).unwrap().iter().any(|i| i.id == design_review.id));
     }
 }

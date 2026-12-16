@@ -366,6 +366,46 @@ impl ClipboardPopup {
             return;
         }
         let sep = self.current_separator(cx);
+        let is_mixed = summary.image_count > 0 || summary.file_count > 0;
+        if is_mixed {
+            let mut parts: Vec<String> = Vec::new();
+            if summary.text_count > 0 {
+                parts.push(format!("{} 段文本", summary.text_count));
+            }
+            let total_imgs = summary.image_count + summary.image_file_count;
+            let other_files = summary.file_count.saturating_sub(summary.image_file_count);
+            if total_imgs > 0 {
+                parts.push(format!("{total_imgs} 张图片"));
+            }
+            if other_files > 0 {
+                parts.push(format!("{other_files} 个文件"));
+            }
+            let header = format!("按顺序自动分段贴入：{}", parts.join(" · "));
+            let text_ids: Vec<i64> = summary
+                .entries
+                .iter()
+                .filter(|(_, k, _)| !matches!(k, ItemKind::Image | ItemKind::Files))
+                .map(|(id, _, _)| *id)
+                .collect();
+            let text_only = if !text_ids.is_empty() {
+                self.engine
+                    .build_merged_text(&text_ids, &sep, self.merge_dedup)
+                    .ok()
+            } else {
+                None
+            };
+            let (body, chars, lines, omitted) = match text_only {
+                Some((txt, omitted)) if !txt.is_empty() => {
+                    let chars = txt.chars().count();
+                    let lines = txt.lines().count().max(1);
+                    let excerpt = multiline_excerpt(&txt, 220, 4);
+                    (format!("{header}\n{excerpt}"), chars, lines, omitted)
+                }
+                _ => (header, 0, 1, 0),
+            };
+            self.merge_preview_cache = Some((body, chars, lines, omitted));
+            return;
+        }
         if let Ok((text, omitted)) =
             self.engine
                 .build_merged_text(&self.selected_order, &sep, self.merge_dedup)
@@ -399,16 +439,12 @@ impl ClipboardPopup {
         let target = if copy_only {
             None
         } else {
-            self.prev_window.clone()
+            self.resolve_paste_target()
         };
         let engine = Arc::clone(&self.engine);
 
         if !copy_only {
-            if !self.window_pinned {
-                self.hide_popup(window, cx);
-            } else {
-                self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(600));
-            }
+            self.prepare_window_for_paste(target.as_ref(), window, cx);
         }
 
         let task = cx.background_executor().spawn(async move {
@@ -417,7 +453,8 @@ impl ClipboardPopup {
         let engine_toast = Arc::clone(&self.engine);
         cx.spawn(async move |this, cx| {
             match task.await {
-                Ok((summary, _)) => {
+                Ok((summary, outcome)) => {
+                    let mut is_warning = false;
                     let msg = match summary {
                         MergeResult::Text {
                             chars,
@@ -433,7 +470,7 @@ impl ClipboardPopup {
                         }
                         MergeResult::Files { count } => {
                             let verb = if copy_only { "已合并复制" } else { "已合并粘贴" };
-                            format!("{verb} {count} 个文件路径")
+                            format!("{verb} {count} 个文件")
                         }
                         MergeResult::LongImage {
                             width,
@@ -443,15 +480,56 @@ impl ClipboardPopup {
                             let verb = if copy_only { "已拼接复制" } else { "已拼接粘贴" };
                             format!("{verb} {count} 张长图（{width}×{height}）")
                         }
+                        MergeResult::Mixed {
+                            phases,
+                            delivered_phases,
+                            text_chars,
+                            images,
+                            files,
+                            omitted_duplicates,
+                        } => {
+                            let mut desc: Vec<String> = Vec::new();
+                            if text_chars > 0 {
+                                desc.push(format!("{text_chars} 字"));
+                            }
+                            if images > 0 {
+                                desc.push(format!("{images} 张图片"));
+                            }
+                            if files > 0 {
+                                desc.push(format!("{files} 个文件"));
+                            }
+                            if omitted_duplicates > 0 {
+                                desc.push(format!("已去重 {omitted_duplicates} 项"));
+                            }
+                            let detail = desc.join(" · ");
+                            if copy_only {
+                                if text_chars > 0 && (images > 0 || files > 0) {
+                                    is_warning = true;
+                                    format!("已复制文本（{text_chars} 字）；混合图文/文件请点「合并粘贴」自动分段贴入")
+                                } else {
+                                    format!("已合并复制（{detail}）")
+                                }
+                            } else if matches!(outcome, clip_win32::PasteOutcome::CopiedOnlyElevatedTarget { .. }) {
+                                return;
+                            } else if delivered_phases == 0 {
+                                is_warning = true;
+                                format!("未能切回目标窗口，已写入剪贴板（{detail}）")
+                            } else if delivered_phases < phases {
+                                is_warning = true;
+                                format!("已贴入 {delivered_phases}/{phases} 段（窗口已切换，已停止避免误贴）")
+                            } else {
+                                format!("已合并粘贴（{detail}）")
+                            }
+                        }
                     };
                     if copy_only {
                         let _ = this.update(cx, |view, cx| {
-                            view.set_toast(msg, false, cx);
+                            view.set_toast(msg, is_warning, cx);
                         });
                     } else {
                         engine_toast.emit(CoreEvent::Toast {
                             message: msg,
-                            is_warning: false,
+                            is_warning,
                         });
                     }
                 }
@@ -482,14 +560,10 @@ impl ClipboardPopup {
         cx.notify();
         let ids = self.selected_order.clone();
         let total = ids.len();
-        let target = if copy_only { None } else { self.prev_window.clone() };
+        let target = if copy_only { None } else { self.resolve_paste_target() };
         let engine = Arc::clone(&self.engine);
         if target.is_some() {
-            if !self.window_pinned {
-                self.hide_popup(window, cx);
-            } else {
-                self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(600));
-            }
+            self.prepare_window_for_paste(target.as_ref(), window, cx);
         }
         let task = cx.background_executor().spawn(async move {
             engine.paste_image_batch(&ids, target.as_ref())
@@ -497,7 +571,7 @@ impl ClipboardPopup {
         cx.spawn(async move |this, cx| {
             let (msg, warn) = match task.await {
                 Ok(clip_win32::PasteOutcome::Pasted { .. }) =>
-                    (format!("已发出 {total} 张图片的粘贴请求"), false),
+                    (format!("已贴入 {total} 张图片"), false),
                 Ok(_) => (format!("已复制 {total} 张独立图片，可按 Ctrl+V 粘贴"), false),
                 Err(err) => (format!("多图粘贴失败：{err}"), true),
             };
@@ -648,10 +722,7 @@ impl ClipboardPopup {
             return;
         }
         let ids = self.selected_order.clone();
-        let target = self
-            .prev_window
-            .clone()
-            .or_else(|| self.engine.last_external_target());
+        let target = self.resolve_paste_target();
         match self.engine.start_sequential_paste(&ids) {
             Ok(0) => {
                 self.set_toast("所选记录均已失效", true, cx);
@@ -659,12 +730,7 @@ impl ClipboardPopup {
             Ok(total) => {
                 self.exit_multi_select(cx);
                 if target.is_some() {
-                    if !self.window_pinned {
-                        self.hide_popup(window, cx);
-                    } else {
-                        self.suppress_blur_until =
-                            Some(Instant::now() + Duration::from_millis(600));
-                    }
+                    self.prepare_window_for_paste(target.as_ref(), window, cx);
                     let engine = Arc::clone(&self.engine);
                     std::thread::spawn(move || {
                         if let Err(e) = engine.pop_and_paste_stack(target.as_ref()) {
@@ -1573,16 +1639,8 @@ impl ClipboardPopup {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let target = this
-                                        .prev_window
-                                        .clone()
-                                        .or_else(|| this.engine.last_external_target());
-                                    if !this.window_pinned {
-                                        this.hide_popup(window, cx);
-                                    } else {
-                                        this.suppress_blur_until =
-                                            Some(Instant::now() + Duration::from_millis(600));
-                                    }
+                                    let target = this.resolve_paste_target();
+                                    this.prepare_window_for_paste(target.as_ref(), window, cx);
                                     let engine = Arc::clone(&this.engine);
                                     std::thread::spawn(move || {
                                         if let Err(e) = engine.pop_and_paste_stack(target.as_ref())

@@ -1,5 +1,5 @@
 use crate::error::{Result, StoreError};
-use crate::models::DetectedMetadata;
+use crate::models::{ColorFamily, DetectedMetadata};
 use chrono::{DateTime, Local, TimeZone};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -242,8 +242,8 @@ pub fn detect_smart_metadata(text: &str) -> DetectedMetadata {
         return meta;
     }
 
-    // 1. Color detection (#RGB, #RRGGBB, #RRGGBBAA, rgb(r,g,b))
-    if trimmed.len() <= 36 {
+    // 1. Color detection (#RGB, #RGBA, #RRGGBB, #RRGGBBAA, rgb/rgba, hsl/hsla)
+    if trimmed.len() <= 48 {
         if let Some((rgba, hex)) = parse_color(trimmed) {
             meta.color_rgba = Some(rgba);
             meta.color_hex = Some(hex);
@@ -339,6 +339,7 @@ pub fn looks_like_secret(text: &str) -> bool {
 }
 
 pub fn parse_color(s: &str) -> Option<([u8; 4], String)> {
+    let s = s.trim().trim_end_matches(';').trim();
     if let Some(hex) = s.strip_prefix('#') {
         let bytes = hex.as_bytes();
         let parse_hex = |slice: &str| u8::from_str_radix(slice, 16).ok();
@@ -348,6 +349,13 @@ pub fn parse_color(s: &str) -> Option<([u8; 4], String)> {
                 let g = parse_hex(&hex[1..2])? * 17;
                 let b = parse_hex(&hex[2..3])? * 17;
                 return Some(([r, g, b, 255], format!("#{r:02X}{g:02X}{b:02X}")));
+            }
+            4 => {
+                let r = parse_hex(&hex[0..1])? * 17;
+                let g = parse_hex(&hex[1..2])? * 17;
+                let b = parse_hex(&hex[2..3])? * 17;
+                let a = parse_hex(&hex[3..4])? * 17;
+                return Some(([r, g, b, a], format!("#{r:02X}{g:02X}{b:02X}{a:02X}")));
             }
             6 => {
                 let r = parse_hex(&hex[0..2])?;
@@ -367,17 +375,237 @@ pub fn parse_color(s: &str) -> Option<([u8; 4], String)> {
     }
 
     let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
-        let nums: Vec<u8> = inner
-            .split(',')
-            .filter_map(|p| p.trim().parse::<u8>().ok())
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
             .collect();
-        if nums.len() == 3 {
-            return Some((
-                [nums[0], nums[1], nums[2], 255],
-                format!("#{:02X}{:02X}{:02X}", nums[0], nums[1], nums[2]),
-            ));
+        if parts.len() == 3 || parts.len() == 4 {
+            let r = parse_rgb_channel(parts[0])?;
+            let g = parse_rgb_channel(parts[1])?;
+            let b = parse_rgb_channel(parts[2])?;
+            let a = if parts.len() == 4 {
+                parse_alpha_channel(parts[3])?
+            } else {
+                255
+            };
+            let hex = if a == 255 {
+                format!("#{r:02X}{g:02X}{b:02X}")
+            } else {
+                format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+            };
+            return Some(([r, g, b, a], hex));
         }
+    }
+
+    if let Some(inner) = lower
+        .strip_prefix("hsla(")
+        .or_else(|| lower.strip_prefix("hsl("))
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() == 3 || parts.len() == 4 {
+            let h_raw = parts[0].strip_suffix("deg").unwrap_or(parts[0]);
+            let h = h_raw.parse::<f32>().ok()?;
+            let s_pct = parts[1].strip_suffix('%')?.parse::<f32>().ok()?;
+            let l_pct = parts[2].strip_suffix('%')?.parse::<f32>().ok()?;
+            if !(0.0..=100.0).contains(&s_pct) || !(0.0..=100.0).contains(&l_pct) {
+                return None;
+            }
+            let a = if parts.len() == 4 {
+                parse_alpha_channel(parts[3])?
+            } else {
+                255
+            };
+            let (r, g, b) = hsl_to_rgb(h, s_pct / 100.0, l_pct / 100.0);
+            let hex = if a == 255 {
+                format!("#{r:02X}{g:02X}{b:02X}")
+            } else {
+                format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+            };
+            return Some(([r, g, b, a], hex));
+        }
+    }
+
+    None
+}
+
+fn parse_rgb_channel(s: &str) -> Option<u8> {
+    if let Some(pct) = s.strip_suffix('%') {
+        let v = pct.parse::<f32>().ok()?;
+        if (0.0..=100.0).contains(&v) {
+            return Some((v * 2.55).round().clamp(0.0, 255.0) as u8);
+        }
+        return None;
+    }
+    if let Ok(u) = s.parse::<u8>() {
+        return Some(u);
+    }
+    let f = s.parse::<f32>().ok()?;
+    if (0.0..=255.0).contains(&f) {
+        Some(f.round() as u8)
+    } else {
+        None
+    }
+}
+
+fn parse_alpha_channel(s: &str) -> Option<u8> {
+    if let Some(pct) = s.strip_suffix('%') {
+        let v = pct.parse::<f32>().ok()?;
+        if (0.0..=100.0).contains(&v) {
+            return Some((v * 2.55).round().clamp(0.0, 255.0) as u8);
+        }
+        return None;
+    }
+    let v = s.parse::<f32>().ok()?;
+    if (0.0..=1.0).contains(&v) {
+        Some((v * 255.0).round().clamp(0.0, 255.0) as u8)
+    } else if (0.0..=255.0).contains(&v) {
+        Some(v.round() as u8)
+    } else {
+        None
+    }
+}
+
+fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let h = h_deg.rem_euclid(360.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Classify an RGBA color into a perceptual human-memory color family (HSL space).
+pub fn classify_color_family(rgba: [u8; 4]) -> ColorFamily {
+    let r = rgba[0] as f32 / 255.0;
+    let g = rgba[1] as f32 / 255.0;
+    let b = rgba[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) * 0.5;
+    let s = if d <= 1e-6 {
+        0.0
+    } else {
+        d / (1.0 - (2.0 * l - 1.0).abs())
+    };
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+
+    let l_pct = l * 100.0;
+    let s_pct = s * 100.0;
+
+    if l_pct <= 12.0 || (max <= 0.16 && d <= 0.08) {
+        return ColorFamily::Black;
+    }
+    if (l_pct >= 94.0 && d <= 0.10) || (l_pct >= 92.0 && s_pct <= 25.0) {
+        return ColorFamily::White;
+    }
+    if s_pct <= 12.0 || d <= 0.05 {
+        return ColorFamily::Gray;
+    }
+    if (12.0..=42.0).contains(&h) && l_pct < 38.0 {
+        return ColorFamily::Brown;
+    }
+    if h >= 335.0 || h < 12.0 {
+        if l_pct >= 68.0 && s_pct >= 25.0 {
+            ColorFamily::Pink
+        } else {
+            ColorFamily::Red
+        }
+    } else if h < 43.0 {
+        ColorFamily::Orange
+    } else if h < 69.0 {
+        ColorFamily::Yellow
+    } else if h < 163.0 {
+        ColorFamily::Green
+    } else if h < 199.0 {
+        ColorFamily::Cyan
+    } else if h < 256.0 {
+        ColorFamily::Blue
+    } else if h < 306.0 {
+        ColorFamily::Purple
+    } else {
+        ColorFamily::Pink
+    }
+}
+
+/// Fast zero-regex scan for a standalone or embedded color value (`#RRGGBB`, `rgb(...)`, `hsl(...)`)
+/// inside short CSS/design lines (<= 200 bytes).
+pub fn find_embedded_color(text: &str) -> Option<([u8; 4], String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return None;
+    }
+    if let Some(c) = parse_color(trimmed) {
+        return Some(c);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let hex_len = end - (i + 1);
+                let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if next_ok && matches!(hex_len, 6 | 8) {
+                    if let Some(c) = parse_color(&trimmed[i..end]) {
+                        return Some(c);
+                    }
+                }
+            }
+        } else if (bytes[i] == b'r' || bytes[i] == b'R' || bytes[i] == b'h' || bytes[i] == b'H')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let rest = &trimmed[i..];
+            let rest_lower_prefix = rest.as_bytes();
+            let is_fn = rest_lower_prefix
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"rgb(") || p.eq_ignore_ascii_case(b"hsl("))
+                || rest_lower_prefix.get(..5).is_some_and(|p| {
+                    p.eq_ignore_ascii_case(b"rgba(") || p.eq_ignore_ascii_case(b"hsla(")
+                });
+            if is_fn {
+                if let Some(close) = rest.find(')') {
+                    if close <= 44 {
+                        if let Some(c) = parse_color(&rest[..=close]) {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
     }
     None
 }
@@ -742,5 +970,29 @@ mod tests {
 
         let sec = detect_smart_metadata("sk-proj-abcdefghijklmnopqrstuvwxyz123456");
         assert!(sec.is_sensitive_secret);
+    }
+
+    #[test]
+    fn parses_rgba_hsl_embedded_colors_and_families() {
+        let (rgba, hex) = parse_color("rgba(217, 119, 87, 0.8)").unwrap();
+        assert_eq!(rgba[0..3], [217, 119, 87]);
+        assert!(hex.starts_with("#D97757"));
+        assert_eq!(classify_color_family(rgba), ColorFamily::Orange);
+
+        let (hsl_rgba, _) = parse_color("hsl(217, 91%, 60%)").unwrap();
+        assert_eq!(classify_color_family(hsl_rgba), ColorFamily::Blue);
+
+        let (green_rgba, _) = parse_color("#166534").unwrap();
+        assert_eq!(classify_color_family(green_rgba), ColorFamily::Green);
+
+        let (black_rgba, _) = parse_color("#111827").unwrap();
+        assert_eq!(classify_color_family(black_rgba), ColorFamily::Black);
+
+        let (white_rgba, _) = parse_color("#FAF8F3").unwrap();
+        assert_eq!(classify_color_family(white_rgba), ColorFamily::White);
+
+        let embedded = find_embedded_color("--brand-accent: #D97757;").unwrap();
+        assert_eq!(embedded.1, "#D97757");
+        assert_eq!(classify_color_family(embedded.0), ColorFamily::Orange);
     }
 }

@@ -7,17 +7,21 @@ use clip_store::{
     expand_snippet_variables, looks_like_secret,
 };
 use clip_win32::clipboard::{
-    ClipboardMonitor, DEFAULT_MAX_FORMAT_BYTES, snapshot_clipboard_for_restore, write_clipboard,
-    write_plain_text,
+    ClipboardMonitor, ClipboardReadReceipt, DEFAULT_MAX_FORMAT_BYTES,
+    materialize_pending_paste_offer, restore_if_unchanged, snapshot_clipboard_for_restore,
+    write_clipboard_for_paste, write_plain_text,
 };
 use clip_win32::hotkey::{HotkeyHook, set_sequential_paste_armed};
-use clip_win32::paste::{LocalPasteDriver, PasteDriver};
+use clip_win32::paste::{
+    LocalPasteDriver, PasteDriver, TargetAppKind, classify_target_app, default_generic_profile,
+};
 use clip_win32::{
     CapturedClipboard, ClipboardFormatKind, ClipboardPayload, HotkeyEvent, PasteOutcome,
     WindowSnapshot,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::RwLock;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +58,86 @@ pub enum MergeResult {
         height: u32,
         count: usize,
     },
+    /// Heterogeneous or multi-phase paste (e.g. Text + Image, Text + File + Image,
+    /// or per-image bitmap batch) delivered cleanly in ordered compatible phases.
+    Mixed {
+        phases: usize,
+        delivered_phases: usize,
+        text_chars: usize,
+        images: usize,
+        files: usize,
+        omitted_duplicates: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastePhaseKind {
+    Text,
+    ImageBitmap,
+    Files,
+}
+
+#[derive(Debug, Clone)]
+pub struct PastePhase {
+    pub kind: PastePhaseKind,
+    pub payloads: Vec<ClipboardPayload>,
+    pub extra_file_paths: Option<Vec<String>>,
+}
+
+/// Ordered delivery plan decomposed into app-compatible clipboard phases.
+#[derive(Debug)]
+pub struct MergePlan {
+    pub phases: Vec<PastePhase>,
+    pub summary: MergeResult,
+    pub exports: Vec<tempfile::TempPath>,
+}
+
+/// Internal clipboard I/O abstraction so production uses real Win32 clipboard APIs
+/// while deterministic unit tests can verify multi-phase payloads, busy retries, and
+/// Stealth Paste restoration without mutating the interactive desktop clipboard.
+trait ClipboardIo: Send + Sync {
+    fn snapshot_for_restore(&self) -> Option<Vec<ClipboardPayload>>;
+    fn write_for_paste(
+        &self,
+        payloads: &[ClipboardPayload],
+        mark_internal: bool,
+        monitor_consumption: bool,
+    ) -> clip_win32::Result<(u32, Option<Arc<ClipboardReadReceipt>>)>;
+    fn restore_if_unchanged(
+        &self,
+        payloads: &[ClipboardPayload],
+        expected_seq: u32,
+    ) -> clip_win32::Result<bool>;
+    fn materialize_pending(&self) -> clip_win32::Result<()>;
+}
+
+struct Win32ClipboardIo;
+
+impl ClipboardIo for Win32ClipboardIo {
+    fn snapshot_for_restore(&self) -> Option<Vec<ClipboardPayload>> {
+        snapshot_clipboard_for_restore()
+    }
+
+    fn write_for_paste(
+        &self,
+        payloads: &[ClipboardPayload],
+        mark_internal: bool,
+        monitor_consumption: bool,
+    ) -> clip_win32::Result<(u32, Option<Arc<ClipboardReadReceipt>>)> {
+        write_clipboard_for_paste(payloads, mark_internal, monitor_consumption)
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        payloads: &[ClipboardPayload],
+        expected_seq: u32,
+    ) -> clip_win32::Result<bool> {
+        restore_if_unchanged(payloads, expected_seq)
+    }
+
+    fn materialize_pending(&self) -> clip_win32::Result<()> {
+        materialize_pending_paste_offer()
+    }
 }
 
 /// Events pushed from `CoreEngine` to the GPUI UI layer (zero polling!).
@@ -117,20 +201,13 @@ pub enum WritebackMode {
     ForceFileList,
 }
 
-fn is_file_manager_app(process_name: &str) -> bool {
-    matches!(
-        process_name.to_ascii_lowercase().as_str(),
-        "explorer.exe"
-            | "dopus.exe"
-            | "totalcmd.exe"
-            | "totalcmd64.exe"
-            | "files.exe"
-            | "xyplorer.exe"
-            | "onecommander.exe"
-            | "q-dir.exe"
-            | "doublecmd.exe"
-            | "everything.exe"
-    )
+fn payloads_contain_media(payloads: &[ClipboardPayload]) -> bool {
+    payloads.iter().any(|p| {
+        matches!(
+            p.kind,
+            ClipboardFormatKind::ImagePng { .. } | ClipboardFormatKind::FileList
+        )
+    })
 }
 
 mod image_batch;
@@ -143,13 +220,14 @@ pub struct CoreEngine {
     config: RwLock<AppConfig>,
     paste_stack: PasteStack,
     paste_driver: Arc<dyn PasteDriver>,
+    clipboard_io: Arc<dyn ClipboardIo>,
     event_tx: Sender<CoreEvent>,
     event_rx: Receiver<CoreEvent>,
     ingest_counter: AtomicU64,
     snapshots: Sender<SnapshotJob>,
     snapshot_generation: Arc<AtomicU64>,
     last_external_target: RwLock<Option<WindowSnapshot>>,
-    last_self_write: parking_lot::Mutex<Option<RecentSelfWrite>>,
+    recent_self_writes: parking_lot::Mutex<VecDeque<RecentSelfWrite>>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -172,6 +250,15 @@ impl CoreEngine {
         data_dir: impl AsRef<Path>,
         protector: Option<Arc<dyn MasterKeyProtector>>,
         paste_driver: Arc<dyn PasteDriver>,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_backends(data_dir, protector, paste_driver, Arc::new(Win32ClipboardIo))
+    }
+
+    fn open_with_backends(
+        data_dir: impl AsRef<Path>,
+        protector: Option<Arc<dyn MasterKeyProtector>>,
+        paste_driver: Arc<dyn PasteDriver>,
+        clipboard_io: Arc<dyn ClipboardIo>,
     ) -> Result<Arc<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let config = AppConfig::load_or_default(&data_dir);
@@ -216,11 +303,12 @@ impl CoreEngine {
             config: RwLock::new(config),
             paste_stack: PasteStack::new(),
             paste_driver,
+            clipboard_io,
             event_tx,
             event_rx,
             ingest_counter: AtomicU64::new(0),
             last_external_target: RwLock::new(None),
-            last_self_write: parking_lot::Mutex::new(None),
+            recent_self_writes: parking_lot::Mutex::new(VecDeque::with_capacity(12)),
             runtime,
         }))
     }
@@ -303,7 +391,11 @@ impl CoreEngine {
             }
         }
 
-        *self.last_self_write.lock() = Some(RecentSelfWrite {
+        let mut ring = self.recent_self_writes.lock();
+        if ring.len() >= 12 {
+            ring.pop_front();
+        }
+        ring.push_back(RecentSelfWrite {
             written_at: Instant::now(),
             text_hash,
             file_paths_lower,
@@ -312,45 +404,65 @@ impl CoreEngine {
     }
 
     fn is_recent_self_write_echo(&self, captured: &CapturedClipboard) -> bool {
-        const ECHO_WINDOW: Duration = Duration::from_millis(2500);
-        let guard = self.last_self_write.lock();
-        let Some(ref last) = *guard else {
-            return false;
-        };
-        if last.written_at.elapsed() > ECHO_WINDOW {
+        const ECHO_WINDOW: Duration = Duration::from_millis(4000);
+        let mut ring = self.recent_self_writes.lock();
+        while ring
+            .front()
+            .is_some_and(|w| w.written_at.elapsed() > ECHO_WINDOW)
+        {
+            ring.pop_front();
+        }
+        if ring.is_empty() {
             return false;
         }
-        if !captured.file_paths.is_empty() {
-            if let Some(ref prev_files) = last.file_paths_lower {
-                let cap_lower: Vec<String> = captured
-                    .file_paths
-                    .iter()
-                    .map(|p| p.to_ascii_lowercase())
-                    .collect();
-                if &cap_lower == prev_files {
+        let cap_files_lower: Option<Vec<String>> = (!captured.file_paths.is_empty()).then(|| {
+            captured
+                .file_paths
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect()
+        });
+        let cap_img = captured
+            .image_png()
+            .map(|(png, w, h)| (png, w, h, clip_store::blake3_bytes(png)));
+        let cap_txt_hash = if captured.file_paths.is_empty() && cap_img.is_none() {
+            captured
+                .plain_text()
+                .map(|txt| clip_store::blake3_bytes(txt.as_bytes()))
+        } else {
+            None
+        };
+        let mut decoded_px_hash: Option<Option<[u8; 32]>> = None;
+
+        for last in ring.iter().rev() {
+            if let (Some(cap_files), Some(prev_files)) =
+                (cap_files_lower.as_ref(), last.file_paths_lower.as_ref())
+            {
+                if cap_files == prev_files {
                     return true;
                 }
             }
-        }
-        if let Some((png_bytes, w, h)) = captured.image_png() {
-            if let Some((ew, eh, e_png_hash, e_px_hash)) = last.image_sig {
+            if let (Some((png_bytes, w, h, png_hash)), Some((ew, eh, e_png_hash, e_px_hash))) =
+                (cap_img, last.image_sig)
+            {
                 if w == ew && h == eh {
-                    if clip_store::blake3_bytes(png_bytes) == e_png_hash {
+                    if png_hash == e_png_hash {
                         return true;
                     }
                     if let Some(expected_px) = e_px_hash {
-                        if let Ok((rgba, _, _)) = clip_win32::dib::decode_png_to_rgba(png_bytes) {
-                            if clip_store::blake3_bytes(&rgba) == expected_px {
-                                return true;
-                            }
+                        let actual_px = *decoded_px_hash.get_or_insert_with(|| {
+                            clip_win32::dib::decode_png_to_rgba(png_bytes)
+                                .ok()
+                                .map(|(rgba, _, _)| clip_store::blake3_bytes(&rgba))
+                        });
+                        if actual_px == Some(expected_px) {
+                            return true;
                         }
                     }
                 }
             }
-        }
-        if captured.file_paths.is_empty() && captured.image_png().is_none() {
-            if let (Some(txt), Some(e_txt)) = (captured.plain_text(), last.text_hash) {
-                if clip_store::blake3_bytes(txt.as_bytes()) == e_txt {
+            if let (Some(txt_hash), Some(e_txt)) = (cap_txt_hash, last.text_hash) {
+                if txt_hash == e_txt {
                     return true;
                 }
             }
@@ -455,6 +567,10 @@ impl CoreEngine {
         }
         self.paste_stack.replace_all(entries);
         let len = self.paste_stack.len();
+        if len > 0 && self.config().stealth_paste {
+            let snapshot = self.clipboard_io.snapshot_for_restore();
+            self.paste_stack.set_session_restore(snapshot);
+        }
         set_sequential_paste_armed(len > 0);
         self.emit(CoreEvent::PasteStackChanged { len });
         Ok(len)
@@ -750,21 +866,76 @@ impl CoreEngine {
         )
     }
 
-    pub fn paste_item_with_mode(
+    fn write_clipboard_with_retry(
+        &self,
+        payloads: &[ClipboardPayload],
+        mark_internal: bool,
+        monitor_consumption: bool,
+    ) -> Result<(u32, Option<Arc<ClipboardReadReceipt>>)> {
+        let mut attempt = 0u8;
+        loop {
+            match self
+                .clipboard_io
+                .write_for_paste(payloads, mark_internal, monitor_consumption)
+            {
+                Ok(res) => return Ok(res),
+                Err(clip_win32::Win32Error::ClipboardBusy { .. }) if attempt < 2 => {
+                    attempt += 1;
+                    if self.paste_driver.is_live_os_driver() {
+                        std::thread::sleep(Duration::from_millis(90 * attempt as u64));
+                    }
+                }
+                Err(e) => return Err(CoreError::Win32(e)),
+            }
+        }
+    }
+
+    fn schedule_stealth_restore(
+        &self,
+        orig: Vec<ClipboardPayload>,
+        written_seq: u32,
+        target: Option<&WindowSnapshot>,
+        is_media: bool,
+    ) {
+        let cfg = self.config();
+        let media_floor = if is_media {
+            target
+                .map(|w| classify_target_app(&w.process_name, &w.window_class))
+                .unwrap_or_else(default_generic_profile)
+                .min_stealth_restore_media_ms
+        } else {
+            0
+        };
+        let delay = Duration::from_millis(cfg.stealth_restore_delay_ms.max(media_floor));
+        let io = Arc::clone(&self.clipboard_io);
+        if !self.paste_driver.is_live_os_driver() {
+            let _ = io.restore_if_unchanged(&orig, written_seq);
+            return;
+        }
+        self.runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = io.restore_if_unchanged(&orig, written_seq);
+            })
+            .await;
+        });
+    }
+
+    fn paste_item_internal(
         &self,
         item_id: i64,
         target: Option<&WindowSnapshot>,
         transform: Option<TransformKind>,
         stealth_override: Option<bool>,
         mode: WritebackMode,
-    ) -> Result<PasteOutcome> {
+    ) -> Result<(PasteOutcome, u32, bool)> {
         let item = self.store.get_item(item_id)?;
         let cfg = self.config();
         let use_stealth = stealth_override.unwrap_or(cfg.stealth_paste);
 
         // Snapshot current user clipboard BEFORE overwriting if Stealth Paste is enabled
         let prev_clipboard = if use_stealth && target.is_some() {
-            snapshot_clipboard_for_restore()
+            self.clipboard_io.snapshot_for_restore()
         } else {
             None
         };
@@ -777,6 +948,7 @@ impl CoreEngine {
             ));
         }
 
+        let is_media = payloads_contain_media(&payloads);
         let extra_paths: Option<Vec<String>> = if item.kind == ItemKind::Files {
             Some(
                 item.file_entries
@@ -788,7 +960,7 @@ impl CoreEngine {
             None
         };
         self.record_self_write_echo(&payloads, extra_paths.as_deref());
-        let written_seq = write_clipboard(&payloads, true)?;
+        let (written_seq, _) = self.write_clipboard_with_retry(&payloads, true, false)?;
         let _ = self.store.bump_use_count(item_id);
 
         let outcome = if let Some(win) = target {
@@ -800,14 +972,7 @@ impl CoreEngine {
         // Restore original clipboard asynchronously after target app consumes Ctrl+V
         if let Some(orig) = prev_clipboard {
             if matches!(outcome, PasteOutcome::Pasted { .. }) {
-                let delay = Duration::from_millis(cfg.stealth_restore_delay_ms);
-                self.runtime.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = clip_win32::clipboard::restore_if_unchanged(&orig, written_seq);
-                    })
-                    .await;
-                });
+                self.schedule_stealth_restore(orig, written_seq, target, is_media);
             }
         }
 
@@ -820,6 +985,19 @@ impl CoreEngine {
             });
         }
 
+        Ok((outcome, written_seq, is_media))
+    }
+
+    pub fn paste_item_with_mode(
+        &self,
+        item_id: i64,
+        target: Option<&WindowSnapshot>,
+        transform: Option<TransformKind>,
+        stealth_override: Option<bool>,
+        mode: WritebackMode,
+    ) -> Result<PasteOutcome> {
+        let (outcome, _, _) =
+            self.paste_item_internal(item_id, target, transform, stealth_override, mode)?;
         Ok(outcome)
     }
 
@@ -851,13 +1029,31 @@ impl CoreEngine {
     }
 
     /// Pop the head of the FIFO Paste Stack and paste it into `target`.
+    ///
+    /// - Supports ALL item kinds (Text, RichText, Image, single image file, multi-file, Vault).
+    /// - Preserves the queue head untouched on transient errors (e.g. `ClipboardBusy`) so zero items are lost.
+    /// - When Stealth Paste is enabled, preserves the pre-session original clipboard snapshot across
+    ///   rapid sequential pops and restores it cleanly without ever snapshotting intermediate items!
     pub fn pop_and_paste_stack(
         &self,
         target: Option<&WindowSnapshot>,
     ) -> Result<Option<PasteOutcome>> {
-        let Some(outcome) = self
-            .paste_stack
-            .try_consume(|entry| self.paste_item(entry.item_id, target, None, Some(false)))?
+        let cfg = self.config();
+        if cfg.stealth_paste && target.is_some() && self.paste_stack.session_restore().is_none() {
+            let snap = self.clipboard_io.snapshot_for_restore();
+            self.paste_stack.set_session_restore(snap);
+        }
+
+        let Some(((outcome, written_seq, is_media), remaining)) =
+            self.paste_stack.try_consume_with_remaining(|entry| {
+                self.paste_item_internal(
+                    entry.item_id,
+                    target,
+                    None,
+                    Some(false),
+                    WritebackMode::Default,
+                )
+            })?
         else {
             self.emit(CoreEvent::Toast {
                 message: "队列已为空".into(),
@@ -865,9 +1061,23 @@ impl CoreEngine {
             });
             return Ok(None);
         };
-        let remaining = self.paste_stack.len();
+
         set_sequential_paste_armed(remaining > 0);
         self.emit(CoreEvent::PasteStackChanged { len: remaining });
+
+        if cfg.stealth_paste && matches!(outcome, PasteOutcome::Pasted { .. }) {
+            let restore_orig = if remaining == 0 {
+                self.paste_stack.take_session_restore()
+            } else {
+                self.paste_stack.session_restore()
+            };
+            if let Some(orig) = restore_orig {
+                self.schedule_stealth_restore(orig, written_seq, target, is_media);
+            }
+        } else if remaining == 0 {
+            let _ = self.paste_stack.take_session_restore();
+        }
+
         match &outcome {
             PasteOutcome::Pasted { .. } => {
                 self.emit(CoreEvent::Toast {
@@ -892,7 +1102,7 @@ impl CoreEngine {
                 });
             }
             PasteOutcome::CopiedOnlyElevatedTarget { .. } => {
-                // `paste_item` already emitted the elevated-target warning toast.
+                // `paste_item_internal` already emitted the elevated-target warning toast.
             }
         }
         Ok(Some(outcome))
@@ -1058,7 +1268,345 @@ impl CoreEngine {
         ))
     }
 
-    /// Merge selected items and either paste into `target` or copy to clipboard.
+    /// Build an ordered, target-aware delivery plan for ANY multi-select combination:
+    /// - Pure text -> 1 `Text` phase (joined with `separator`, optional `dedup`)
+    /// - Pure non-image files (or files in FileManager) -> 1 `Files` phase (`CF_HDROP`)
+    /// - Pure images -> vertical long PNG (matching `build_merged_payloads`; UI batch uses `build_image_batch_plan`)
+    /// - Mixed Text + Image / Text + File / Image + File / Text + File + Image (in ANY order!) ->
+    ///   decomposed into ordered compatible phases (`Text`, `ImageBitmap`, `Files`) with consecutive
+    ///   texts merged and cross-phase text separators preserved so EVERY item lands cleanly!
+    pub fn build_merge_plan(
+        &self,
+        item_ids: &[i64],
+        separator: &str,
+        dedup: bool,
+        text_override: Option<&str>,
+        target: Option<&WindowSnapshot>,
+    ) -> Result<MergePlan> {
+        if let Some(custom) = text_override {
+            let lines = custom.lines().count().max(1);
+            let chars = custom.chars().count();
+            return Ok(MergePlan {
+                phases: vec![PastePhase {
+                    kind: PastePhaseKind::Text,
+                    payloads: vec![ClipboardPayload {
+                        kind: ClipboardFormatKind::PlainText,
+                        bytes: custom.as_bytes().to_vec(),
+                    }],
+                    extra_file_paths: None,
+                }],
+                summary: MergeResult::Text {
+                    chars,
+                    lines,
+                    omitted_duplicates: 0,
+                },
+                exports: Vec::new(),
+            });
+        }
+
+        let mut items = Vec::with_capacity(item_ids.len());
+        for &id in item_ids {
+            if let Ok(item) = self.store.get_item(id) {
+                items.push(item);
+            }
+        }
+        if items.is_empty() {
+            return Err(CoreError::Other("未选中可合并的记录".into()));
+        }
+
+        let profile = target
+            .map(|w| classify_target_app(&w.process_name, &w.window_class))
+            .unwrap_or_else(default_generic_profile);
+
+        // 1. Pure all-text / rich-text / snippet selection -> single clean joined text phase
+        if items
+            .iter()
+            .all(|it| matches!(it.kind, ItemKind::Text | ItemKind::RichText | ItemKind::Snippet))
+        {
+            let (merged, omitted_duplicates) = self.build_merged_text(item_ids, separator, dedup)?;
+            if merged.is_empty() {
+                return Err(CoreError::Other("所选记录没有可合并的文本内容".into()));
+            }
+            let lines = merged.lines().count().max(1);
+            let chars = merged.chars().count();
+            return Ok(MergePlan {
+                phases: vec![PastePhase {
+                    kind: PastePhaseKind::Text,
+                    payloads: vec![ClipboardPayload {
+                        kind: ClipboardFormatKind::PlainText,
+                        bytes: merged.into_bytes(),
+                    }],
+                    extra_file_paths: None,
+                }],
+                summary: MergeResult::Text {
+                    chars,
+                    lines,
+                    omitted_duplicates,
+                },
+                exports: Vec::new(),
+            });
+        }
+
+        // 2. Pure all-Files selection -> single merged CF_HDROP phase (zero file body copy)
+        if items.iter().all(|it| it.kind == ItemKind::Files) {
+            let mut merged_paths: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for it in &items {
+                for p in self.resolve_merge_file_paths(it)? {
+                    let key = p.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        merged_paths.push(p);
+                    }
+                }
+            }
+            if merged_paths.is_empty() {
+                return Err(CoreError::Other("所选文件记录无可用路径".into()));
+            }
+            let count = merged_paths.len();
+            return Ok(MergePlan {
+                phases: vec![PastePhase {
+                    kind: PastePhaseKind::Files,
+                    payloads: vec![ClipboardPayload {
+                        kind: ClipboardFormatKind::FileList,
+                        bytes: merged_paths.join("\n").into_bytes(),
+                    }],
+                    extra_file_paths: Some(merged_paths),
+                }],
+                summary: MergeResult::Files { count },
+                exports: Vec::new(),
+            });
+        }
+
+        // 3. Pure all-Image selection -> vertical long PNG (UI multi-image uses paste_image_batch)
+        if items.iter().all(|it| it.kind == ItemKind::Image) {
+            let output =
+                self.compose_long_image(item_ids, clip_win32::longshot::Mode::Smart, false)?;
+            let (stitched, width, height) = (output.png, output.width, output.height);
+            let count = output.pages;
+            return Ok(MergePlan {
+                phases: vec![PastePhase {
+                    kind: PastePhaseKind::ImageBitmap,
+                    payloads: vec![ClipboardPayload {
+                        kind: ClipboardFormatKind::ImagePng { width, height },
+                        bytes: stitched,
+                    }],
+                    extra_file_paths: None,
+                }],
+                summary: MergeResult::LongImage {
+                    width,
+                    height,
+                    count,
+                },
+                exports: Vec::new(),
+            });
+        }
+
+        // 4. Heterogeneous MIXED selection (Text + Image, Text + File, Image + File,
+        //    Text + File + Image in ANY order!): decompose into ordered compatible phases!
+        let mut phases: Vec<PastePhase> = Vec::new();
+        let mut exports: Vec<tempfile::TempPath> = Vec::new();
+        let mut pending_texts: Vec<String> = Vec::new();
+        let mut pending_files: Vec<String> = Vec::new();
+        let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut omitted_duplicates = 0usize;
+        let mut text_chars = 0usize;
+        let mut image_count = 0usize;
+        let mut file_count = 0usize;
+        let mut emitted_any_text = false;
+        let mut prev_text_ended_with_sep = false;
+
+        let flush_texts = |pending: &mut Vec<String>,
+                           phases: &mut Vec<PastePhase>,
+                           emitted_any: &mut bool,
+                           prev_ended_sep: &mut bool,
+                           text_chars: &mut usize| {
+            if pending.is_empty() {
+                return;
+            }
+            let raw_joined = pending.join(separator);
+            pending.clear();
+            if raw_joined.is_empty() {
+                return;
+            }
+            *text_chars += raw_joined.chars().count();
+            let final_text = if *emitted_any
+                && !separator.is_empty()
+                && !*prev_ended_sep
+                && !raw_joined.starts_with(separator)
+            {
+                format!("{separator}{raw_joined}")
+            } else {
+                raw_joined
+            };
+            *emitted_any = true;
+            *prev_ended_sep = !separator.is_empty() && final_text.ends_with(separator);
+            phases.push(PastePhase {
+                kind: PastePhaseKind::Text,
+                payloads: vec![ClipboardPayload {
+                    kind: ClipboardFormatKind::PlainText,
+                    bytes: final_text.into_bytes(),
+                }],
+                extra_file_paths: None,
+            });
+        };
+
+        let flush_files = |pending: &mut Vec<String>, phases: &mut Vec<PastePhase>| {
+            if pending.is_empty() {
+                return;
+            }
+            let batch = std::mem::take(pending);
+            let joined = batch.join("\n");
+            phases.push(PastePhase {
+                kind: PastePhaseKind::Files,
+                payloads: vec![ClipboardPayload {
+                    kind: ClipboardFormatKind::FileList,
+                    bytes: joined.into_bytes(),
+                }],
+                extra_file_paths: Some(batch),
+            });
+        };
+
+        for (index, item) in items.iter().enumerate() {
+            match item.kind {
+                ItemKind::Text | ItemKind::RichText | ItemKind::Snippet => {
+                    flush_files(&mut pending_files, &mut phases);
+                    let piece = self.load_item_text(item)?;
+                    if dedup && !seen_texts.insert(piece.clone()) {
+                        omitted_duplicates += 1;
+                        continue;
+                    }
+                    pending_texts.push(piece);
+                }
+                ItemKind::Image => {
+                    flush_texts(
+                        &mut pending_texts,
+                        &mut phases,
+                        &mut emitted_any_text,
+                        &mut prev_text_ended_with_sep,
+                        &mut text_chars,
+                    );
+                    if profile.kind == TargetAppKind::FileManager {
+                        // Explorer cannot paste raw bitmap directly; export temp PNG and
+                        // coalesce with adjacent files into one CF_HDROP phase.
+                        let (path, export) = self.export_image_item_temp_png(item, index)?;
+                        exports.push(export);
+                        pending_files.push(path);
+                        image_count += 1;
+                    } else {
+                        flush_files(&mut pending_files, &mut phases);
+                        let (png, width, height) = self
+                            .load_item_preview_png(item, None)?
+                            .ok_or_else(|| CoreError::Other("所选图片数据不可用".into()))?;
+                        phases.push(PastePhase {
+                            kind: PastePhaseKind::ImageBitmap,
+                            payloads: vec![ClipboardPayload {
+                                kind: ClipboardFormatKind::ImagePng { width, height },
+                                bytes: png,
+                            }],
+                            extra_file_paths: None,
+                        });
+                        image_count += 1;
+                    }
+                }
+                ItemKind::Files => {
+                    flush_texts(
+                        &mut pending_texts,
+                        &mut phases,
+                        &mut emitted_any_text,
+                        &mut prev_text_ended_with_sep,
+                        &mut text_chars,
+                    );
+                    // Single static image file into chat/browser/AI/editor -> paste as crisp bitmap!
+                    let want_bitmap = profile.single_image_file_as_bitmap
+                        && Self::is_single_image_file(item)
+                        && clip_win32::dib::is_static_image_ext(Path::new(
+                            &item.file_entries[0].file_name,
+                        ));
+                    if want_bitmap {
+                        if let Some(path) = self.resolve_single_image_file_path(item) {
+                            if let Ok((png, width, height)) =
+                                clip_win32::dib::load_image_file_as_png(&path, None)
+                            {
+                                flush_files(&mut pending_files, &mut phases);
+                                phases.push(PastePhase {
+                                    kind: PastePhaseKind::ImageBitmap,
+                                    payloads: vec![ClipboardPayload {
+                                        kind: ClipboardFormatKind::ImagePng { width, height },
+                                        bytes: png,
+                                    }],
+                                    extra_file_paths: Some(vec![
+                                        path.to_string_lossy().into_owned(),
+                                    ]),
+                                });
+                                image_count += 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Regular files, folders, animated GIFs/WebPs, multi-file bundles, or FileManager target
+                    let paths = self.resolve_merge_file_paths(item)?;
+                    for p in paths {
+                        let key = p.to_ascii_lowercase();
+                        if seen_files.insert(key) {
+                            pending_files.push(p);
+                            file_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        flush_texts(
+            &mut pending_texts,
+            &mut phases,
+            &mut emitted_any_text,
+            &mut prev_text_ended_with_sep,
+            &mut text_chars,
+        );
+        flush_files(&mut pending_files, &mut phases);
+
+        // In QQ / TIM, pasting a `CF_HDROP` file opens an immediate modal "发送给..." overlay
+        // that intercepts subsequent Ctrl+V events for Text or Bitmap phases!
+        // Reordering so inline `Text` + `ImageBitmap` phases land inside the composer FIRST
+        // and the `Files` (`CF_HDROP`) phase runs LAST guarantees EVERY item lands safely.
+        if profile.kind == TargetAppKind::Qq && phases.iter().any(|p| p.kind == PastePhaseKind::Files)
+        {
+            let mut non_file: Vec<PastePhase> = Vec::with_capacity(phases.len());
+            let mut file_phases: Vec<PastePhase> = Vec::new();
+            for p in phases {
+                if p.kind == PastePhaseKind::Files {
+                    file_phases.push(p);
+                } else {
+                    non_file.push(p);
+                }
+            }
+            non_file.extend(file_phases);
+            phases = non_file;
+        }
+
+        if phases.is_empty() {
+            return Err(CoreError::Other("所选记录没有可用的粘贴内容".into()));
+        }
+
+        let phase_count = phases.len();
+        Ok(MergePlan {
+            phases,
+            summary: MergeResult::Mixed {
+                phases: phase_count,
+                delivered_phases: 0,
+                text_chars,
+                images: image_count,
+                files: file_count,
+                omitted_duplicates,
+            },
+            exports,
+        })
+    }
+
+    /// Merge selected items and either paste into `target` (using smart phased delivery
+    /// for mixed Text + Image + File selections!) or copy to clipboard.
     pub fn merge_and_paste_items(
         &self,
         item_ids: &[i64],
@@ -1068,10 +1616,14 @@ impl CoreEngine {
         target: Option<&WindowSnapshot>,
         copy_only: bool,
     ) -> Result<(MergeResult, PasteOutcome)> {
-        let (payloads, summary) =
-            self.build_merged_payloads(item_ids, separator, dedup, text_override.as_deref())?;
-        let outcome = self.deliver_merged(&payloads, target, copy_only)?;
-        Ok((summary, outcome))
+        let plan = self.build_merge_plan(
+            item_ids,
+            separator,
+            dedup,
+            text_override.as_deref(),
+            if copy_only { None } else { target },
+        )?;
+        self.deliver_paste_plan(plan, target, copy_only)
     }
 
     pub fn compose_long_image(
@@ -1102,52 +1654,219 @@ impl CoreEngine {
         target: Option<&WindowSnapshot>,
         copy_only: bool,
     ) -> Result<PasteOutcome> {
-        self.deliver_merged(&[ClipboardPayload {
-            kind: ClipboardFormatKind::ImagePng { width: out.width, height: out.height },
-            bytes: out.png.clone(),
-        }], target, copy_only)
+        self.deliver_merged(
+            &[ClipboardPayload {
+                kind: ClipboardFormatKind::ImagePng {
+                    width: out.width,
+                    height: out.height,
+                },
+                bytes: out.png.clone(),
+            }],
+            target,
+            copy_only,
+        )
     }
 
-    fn deliver_merged(
+    pub(super) fn deliver_paste_plan(
         &self,
-        payloads: &[ClipboardPayload],
+        plan: MergePlan,
         target: Option<&WindowSnapshot>,
         copy_only: bool,
-    ) -> Result<PasteOutcome> {
+    ) -> Result<(MergeResult, PasteOutcome)> {
+        let MergePlan {
+            phases,
+            mut summary,
+            exports,
+        } = plan;
+
+        // Retain any exported temp files BEFORE writing CF_HDROP so target apps can read them.
+        self.retain_image_exports(exports);
+
+        // If Stealth Paste is enabled, capture the user's original clipboard BEFORE
+        // starting multi-phase delivery; wait for the spawned restore task only at the end
+        // (no changes needed for copy-only).
+        if copy_only || target.is_none() {
+            if phases.len() == 1 {
+                let p = &phases[0];
+                self.record_self_write_echo(&p.payloads, p.extra_file_paths.as_deref());
+                let _ = self.write_clipboard_with_retry(&p.payloads, true, false)?;
+                return Ok((summary, PasteOutcome::ClipboardWriteOnly));
+            }
+            // Mixed copy-only: if all phases are text/media, copy combined text when present,
+            // otherwise combine all media into a single CF_HDROP file list if possible.
+            let combined_text: String = phases
+                .iter()
+                .filter(|p| p.kind == PastePhaseKind::Text)
+                .filter_map(|p| p.payloads.first())
+                .map(|pl| String::from_utf8_lossy(&pl.bytes).into_owned())
+                .collect();
+            if !combined_text.is_empty() {
+                let payloads = vec![ClipboardPayload {
+                    kind: ClipboardFormatKind::PlainText,
+                    bytes: combined_text.into_bytes(),
+                }];
+                self.record_self_write_echo(&payloads, None);
+                let _ = self.write_clipboard_with_retry(&payloads, true, false)?;
+                return Ok((summary, PasteOutcome::ClipboardWriteOnly));
+            }
+            // No text (e.g. Images + Files copy-only): export bitmaps + combine paths into one CF_HDROP!
+            let mut all_paths: Vec<String> = Vec::new();
+            let mut extra_exports: Vec<tempfile::TempPath> = Vec::new();
+            for (idx, p) in phases.iter().enumerate() {
+                match p.kind {
+                    PastePhaseKind::Files => {
+                        if let Some(first) = p.payloads.first() {
+                            for line in String::from_utf8_lossy(&first.bytes).lines() {
+                                if !line.trim().is_empty() {
+                                    all_paths.push(line.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    PastePhaseKind::ImageBitmap => {
+                        if let Some(first) = p.payloads.first() {
+                            let dir = self.store.restore_dir().join("image-attachments");
+                            std::fs::create_dir_all(&dir)?;
+                            let mut f = tempfile::Builder::new()
+                                .prefix(&format!("rustclip-attachment-{:04}-", idx + 1))
+                                .suffix(".png")
+                                .tempfile_in(&dir)?;
+                            std::io::Write::write_all(&mut f, &first.bytes)?;
+                            std::io::Write::flush(&mut f)?;
+                            let tp = f.into_temp_path();
+                            all_paths.push(tp.to_string_lossy().into_owned());
+                            extra_exports.push(tp);
+                        }
+                    }
+                    PastePhaseKind::Text => {}
+                }
+            }
+            self.retain_image_exports(extra_exports);
+            if !all_paths.is_empty() {
+                let payloads = vec![ClipboardPayload {
+                    kind: ClipboardFormatKind::FileList,
+                    bytes: all_paths.join("\n").into_bytes(),
+                }];
+                self.record_self_write_echo(&payloads, Some(&all_paths));
+                let _ = self.write_clipboard_with_retry(&payloads, true, false)?;
+            }
+            return Ok((summary, PasteOutcome::ClipboardWriteOnly));
+        }
+
+        let win = target.unwrap();
+        let profile = classify_target_app(&win.process_name, &win.window_class);
         let cfg = self.config();
-        let use_stealth = !copy_only && cfg.stealth_paste && target.is_some();
-        let prev_clipboard = if use_stealth {
-            snapshot_clipboard_for_restore()
+        let is_live = self.paste_driver.is_live_os_driver();
+
+        // UIPI check before running multi-phase delivery: copy first/best payload cleanly.
+        if win.is_elevated && !clip_win32::process::is_current_process_elevated() {
+            if let Some(first) = phases.first() {
+                self.record_self_write_echo(&first.payloads, first.extra_file_paths.as_deref());
+                let _ = self.write_clipboard_with_retry(&first.payloads, true, false)?;
+            }
+            self.emit(CoreEvent::Toast {
+                message: format!(
+                    "已合并复制（目标 {} 为管理员窗口，请按 Ctrl+V 手动粘贴）",
+                    win.process_name
+                ),
+                is_warning: true,
+            });
+            return Ok((
+                summary,
+                PasteOutcome::CopiedOnlyElevatedTarget {
+                    process_name: win.process_name.clone(),
+                },
+            ));
+        }
+
+        // Snapshot user's clipboard ONCE before Phase 0 when Stealth Paste is enabled.
+        let prev_clipboard = if cfg.stealth_paste {
+            self.clipboard_io.snapshot_for_restore()
         } else {
             None
         };
 
-        self.record_self_write_echo(payloads, None);
-        let written_seq = write_clipboard(payloads, true)?;
-        let outcome = if !copy_only {
-            if let Some(win) = target {
+        let total_phases = phases.len();
+        let mut delivered_phases = 0usize;
+        let mut last_outcome = PasteOutcome::ClipboardWriteOnly;
+        let mut last_written_seq = 0u32;
+        let mut last_phase_is_media = false;
+
+        for (idx, phase) in phases.iter().enumerate() {
+            let is_last = idx + 1 == total_phases;
+            if idx > 0 && !self.paste_driver.is_target_still_foreground(win) {
+                // User switched windows mid-paste: STOP immediately so we NEVER leak
+                // remaining phases into the wrong window!
+                break;
+            }
+
+            self.record_self_write_echo(&phase.payloads, phase.extra_file_paths.as_deref());
+            // Use delayed-render consumption monitoring ONLY on intermediate phases when live!
+            // On the final phase (`is_last`), write concrete clipboard data before Ctrl+V so
+            // Chromium/Electron/Qt never collide with `OpenClipboard` inside `Materialize`
+            // during `DataTransfer.getData()`, while `schedule_stealth_restore` waits cleanly.
+            let monitor = is_live && !is_last;
+            let (written_seq, receipt) =
+                self.write_clipboard_with_retry(&phase.payloads, true, monitor)?;
+            last_written_seq = written_seq;
+            last_phase_is_media = payloads_contain_media(&phase.payloads);
+
+            let sent_at = Instant::now();
+            let outcome = if idx == 0 {
                 self.paste_driver.restore_and_paste(win, None)?
             } else {
-                PasteOutcome::ClipboardWriteOnly
-            }
-        } else {
-            PasteOutcome::ClipboardWriteOnly
-        };
+                self.paste_driver.paste_followup_phase(win, None)?
+            };
+            last_outcome = outcome.clone();
 
-        if let Some(orig) = prev_clipboard {
-            if matches!(outcome, PasteOutcome::Pasted { .. }) {
-                let delay = Duration::from_millis(cfg.stealth_restore_delay_ms);
-                self.runtime.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = clip_win32::clipboard::restore_if_unchanged(&orig, written_seq);
-                    })
-                    .await;
-                });
+            if !matches!(outcome, PasteOutcome::Pasted { .. }) {
+                if monitor {
+                    let _ = self.clipboard_io.materialize_pending();
+                }
+                break;
+            }
+
+            delivered_phases += 1;
+
+            if !is_last && is_live {
+                let (consume_timeout, post_settle, fallback_delay) = match phase.kind {
+                    PastePhaseKind::Text => (
+                        Duration::from_millis(profile.consume_timeout_text_ms),
+                        Duration::from_millis(profile.post_consume_text_ms),
+                        Duration::from_millis(profile.fallback_inter_phase_text_ms),
+                    ),
+                    PastePhaseKind::ImageBitmap | PastePhaseKind::Files => (
+                        Duration::from_millis(profile.consume_timeout_media_ms),
+                        Duration::from_millis(profile.post_consume_media_ms),
+                        Duration::from_millis(profile.fallback_inter_phase_media_ms),
+                    ),
+                };
+
+                if let Some(rcpt) = receipt {
+                    let _ = rcpt.wait_consumed_after(sent_at, consume_timeout);
+                    std::thread::sleep(post_settle);
+                } else {
+                    std::thread::sleep(fallback_delay);
+                }
+                self.paste_driver.sync_target_queue(win, 80);
             }
         }
 
-        if let PasteOutcome::CopiedOnlyElevatedTarget { ref process_name } = outcome {
+        if let MergeResult::Mixed {
+            delivered_phases: ref mut dp,
+            ..
+        } = summary
+        {
+            *dp = delivered_phases;
+        }
+
+        if let Some(orig) = prev_clipboard {
+            if delivered_phases > 0 && last_written_seq != 0 {
+                self.schedule_stealth_restore(orig, last_written_seq, Some(win), last_phase_is_media);
+            }
+        }
+
+        if let PasteOutcome::CopiedOnlyElevatedTarget { ref process_name } = last_outcome {
             self.emit(CoreEvent::Toast {
                 message: format!(
                     "已合并复制（目标 {process_name} 为管理员窗口，请按 Ctrl+V 手动粘贴）"
@@ -1156,6 +1875,38 @@ impl CoreEngine {
             });
         }
 
+        Ok((summary, last_outcome))
+    }
+
+    fn deliver_merged(
+        &self,
+        payloads: &[ClipboardPayload],
+        target: Option<&WindowSnapshot>,
+        copy_only: bool,
+    ) -> Result<PasteOutcome> {
+        let kind = if payloads
+            .iter()
+            .any(|p| matches!(p.kind, ClipboardFormatKind::FileList))
+        {
+            PastePhaseKind::Files
+        } else if payloads
+            .iter()
+            .any(|p| matches!(p.kind, ClipboardFormatKind::ImagePng { .. }))
+        {
+            PastePhaseKind::ImageBitmap
+        } else {
+            PastePhaseKind::Text
+        };
+        let plan = MergePlan {
+            phases: vec![PastePhase {
+                kind,
+                payloads: payloads.to_vec(),
+                extra_file_paths: None,
+            }],
+            summary: MergeResult::Files { count: 1 },
+            exports: Vec::new(),
+        };
+        let (_, outcome) = self.deliver_paste_plan(plan, target, copy_only)?;
         Ok(outcome)
     }
 
@@ -1344,7 +2095,10 @@ impl CoreEngine {
                     && clip_win32::dib::is_static_image_ext(Path::new(
                         &item.file_entries[0].file_name,
                     ))
-                    && target.is_some_and(|w| !is_file_manager_app(&w.process_name))
+                    && target.is_some_and(|w| {
+                        classify_target_app(&w.process_name, &w.window_class)
+                            .single_image_file_as_bitmap
+                    })
             }
         };
         if want_image_bitmap {
@@ -2006,5 +2760,723 @@ mod tests {
             .unwrap();
         assert_eq!((pw, ph), (2, 2));
         assert!(!preview_png.is_empty());
+    }
+
+    #[derive(Default)]
+    struct MockClipboardState {
+        seq: u32,
+        current: Vec<ClipboardPayload>,
+        writes: Vec<Vec<ClipboardPayload>>,
+        monitor_flags: Vec<bool>,
+        materialize_calls: u32,
+        restores: Vec<(u32, Vec<ClipboardPayload>)>,
+        busy_remaining: u32,
+    }
+
+    struct MockClipboardIo {
+        state: parking_lot::Mutex<MockClipboardState>,
+    }
+
+    impl MockClipboardIo {
+        fn with_initial_text(text: &str) -> Arc<Self> {
+            Arc::new(Self {
+                state: parking_lot::Mutex::new(MockClipboardState {
+                    seq: 1,
+                    current: vec![ClipboardPayload {
+                        kind: ClipboardFormatKind::PlainText,
+                        bytes: text.as_bytes().to_vec(),
+                    }],
+                    writes: Vec::new(),
+                    monitor_flags: Vec::new(),
+                    materialize_calls: 0,
+                    restores: Vec::new(),
+                    busy_remaining: 0,
+                }),
+            })
+        }
+
+        fn fail_next_writes(&self, n: u32) {
+            self.state.lock().busy_remaining = n;
+        }
+    }
+
+    impl ClipboardIo for MockClipboardIo {
+        fn snapshot_for_restore(&self) -> Option<Vec<ClipboardPayload>> {
+            let cur = self.state.lock().current.clone();
+            (!cur.is_empty()).then_some(cur)
+        }
+
+        fn write_for_paste(
+            &self,
+            payloads: &[ClipboardPayload],
+            _mark_internal: bool,
+            monitor_consumption: bool,
+        ) -> clip_win32::Result<(u32, Option<Arc<ClipboardReadReceipt>>)> {
+            let mut st = self.state.lock();
+            if st.busy_remaining > 0 {
+                st.busy_remaining -= 1;
+                return Err(clip_win32::Win32Error::ClipboardBusy { attempts: 1 });
+            }
+            st.seq += 1;
+            st.current = payloads.to_vec();
+            st.writes.push(payloads.to_vec());
+            st.monitor_flags.push(monitor_consumption);
+            Ok((st.seq, None))
+        }
+
+        fn restore_if_unchanged(
+            &self,
+            payloads: &[ClipboardPayload],
+            expected_seq: u32,
+        ) -> clip_win32::Result<bool> {
+            let mut st = self.state.lock();
+            if st.seq != expected_seq {
+                return Ok(false);
+            }
+            st.seq += 1;
+            st.current = payloads.to_vec();
+            st.restores.push((expected_seq, payloads.to_vec()));
+            Ok(true)
+        }
+
+        fn materialize_pending(&self) -> clip_win32::Result<()> {
+            self.state.lock().materialize_calls += 1;
+            Ok(())
+        }
+    }
+
+    struct MockPhasedDriver {
+        /// Optional limit on how many phases see target still foreground (simulates mid-paste Alt+Tab).
+        max_foreground_phases: Option<usize>,
+        live_mode: bool,
+        paste_calls: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl MockPhasedDriver {
+        fn new(max_foreground_phases: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                max_foreground_phases,
+                live_mode: false,
+                paste_calls: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn new_live() -> Arc<Self> {
+            Arc::new(Self {
+                max_foreground_phases: None,
+                live_mode: true,
+                paste_calls: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl PasteDriver for MockPhasedDriver {
+        fn restore_and_paste(
+            &self,
+            target: &WindowSnapshot,
+            _chord_override: Option<PasteKeyChord>,
+        ) -> clip_win32::Result<PasteOutcome> {
+            self.paste_calls
+                .lock()
+                .push(format!("phase0:{}", target.process_name));
+            Ok(PasteOutcome::Pasted {
+                chord: PasteKeyChord::CtrlV,
+                focus_restored: true,
+            })
+        }
+
+        fn paste_followup_phase(
+            &self,
+            target: &WindowSnapshot,
+            _chord_override: Option<PasteKeyChord>,
+        ) -> clip_win32::Result<PasteOutcome> {
+            let mut calls = self.paste_calls.lock();
+            if self
+                .max_foreground_phases
+                .is_some_and(|limit| calls.len() >= limit)
+            {
+                return Ok(PasteOutcome::ClipboardWriteOnly);
+            }
+            calls.push(format!("followup:{}", target.process_name));
+            Ok(PasteOutcome::Pasted {
+                chord: PasteKeyChord::CtrlV,
+                focus_restored: true,
+            })
+        }
+
+        fn is_target_still_foreground(&self, _target: &WindowSnapshot) -> bool {
+            let calls = self.paste_calls.lock();
+            self.max_foreground_phases
+                .is_none_or(|limit| calls.len() < limit)
+        }
+
+        fn is_live_os_driver(&self) -> bool {
+            self.live_mode
+        }
+    }
+
+    fn make_test_png(r: u8, g: u8, b: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let border = x < 4 || y < 4 || x + 4 >= w || y + 4 >= h;
+                if border {
+                    rgba.extend_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+        clip_win32::dib::encode_rgba_to_png(&rgba, w, h).unwrap()
+    }
+
+    fn text_capture(txt: &str, seq: u32) -> CapturedClipboard {
+        CapturedClipboard {
+            sequence_number: seq,
+            source_app: None,
+            privacy: PrivacyFlags {
+                can_include_history: true,
+                can_upload_cloud: true,
+                ..Default::default()
+            },
+            payloads: vec![ClipboardPayload {
+                kind: ClipboardFormatKind::PlainText,
+                bytes: txt.as_bytes().to_vec(),
+            }],
+            file_paths: Vec::new(),
+        }
+    }
+
+    fn image_capture(png: Vec<u8>, w: u32, h: u32, seq: u32) -> CapturedClipboard {
+        CapturedClipboard {
+            sequence_number: seq,
+            source_app: None,
+            privacy: PrivacyFlags {
+                can_include_history: true,
+                can_upload_cloud: true,
+                ..Default::default()
+            },
+            payloads: vec![ClipboardPayload {
+                kind: ClipboardFormatKind::ImagePng { width: w, height: h },
+                bytes: png,
+            }],
+            file_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_text_image_and_file_merge_delivers_all_ordered_phases_across_apps() {
+        let dir = tempdir().unwrap();
+        let io = MockClipboardIo::with_initial_text("USER_ORIG_CLIP");
+        let driver = MockPhasedDriver::new(None);
+        let engine =
+            CoreEngine::open_with_backends(dir.path(), None, driver.clone(), io.clone()).unwrap();
+        engine.update_config(|c| c.stealth_paste = true);
+
+        let t1 = engine
+            .handle_captured_clipboard(text_capture("请帮我看这张截图", 1))
+            .unwrap()
+            .unwrap();
+        let t2 = engine
+            .handle_captured_clipboard(text_capture("以及附带的说明文档", 2))
+            .unwrap()
+            .unwrap();
+        let img1 = engine
+            .handle_captured_clipboard(image_capture(make_test_png(220, 40, 40, 24, 18), 24, 18, 3))
+            .unwrap()
+            .unwrap();
+        let doc_path = dir.path().join("需求清单.txt");
+        fs::write(&doc_path, "需求列表内容").unwrap();
+        let f1 = engine
+            .handle_captured_clipboard(file_capture(vec![doc_path.to_string_lossy().into_owned()]))
+            .unwrap()
+            .unwrap();
+        let t3 = engine
+            .handle_captured_clipboard(text_capture("最后给出优化建议", 5))
+            .unwrap()
+            .unwrap();
+
+        // 1. Mixed [Text1, Text2, File1, Image1, Text3] into Edge (Web AI chat box)
+        let edge = WindowSnapshot {
+            hwnd_raw: 101,
+            pid: 5001,
+            process_name: "msedge.exe".into(),
+            window_class: "Chrome_WidgetWin_1".into(),
+            window_title: "Gemini".into(),
+            is_elevated: false,
+        };
+        let (summary, outcome) = engine
+            .merge_and_paste_items(
+                &[t1.id, t2.id, f1.id, img1.id, t3.id],
+                "\n",
+                false,
+                None,
+                Some(&edge),
+                false,
+            )
+            .unwrap();
+        assert!(matches!(outcome, PasteOutcome::Pasted { .. }));
+        assert_eq!(
+            summary,
+            MergeResult::Mixed {
+                phases: 4,
+                delivered_phases: 4,
+                text_chars: 26,
+                images: 1,
+                files: 1,
+                omitted_duplicates: 0,
+            }
+        );
+        let writes = io.state.lock().writes.clone();
+        assert_eq!(writes.len(), 4);
+        // Phase 0: consecutive t1 + t2 merged with "\n"
+        assert_eq!(writes[0][0].kind, ClipboardFormatKind::PlainText);
+        assert_eq!(
+            String::from_utf8_lossy(&writes[0][0].bytes),
+            "请帮我看这张截图\n以及附带的说明文档"
+        );
+        // Phase 1: actual file CF_HDROP
+        assert_eq!(writes[1][0].kind, ClipboardFormatKind::FileList);
+        assert_eq!(
+            String::from_utf8_lossy(&writes[1][0].bytes),
+            doc_path.to_string_lossy()
+        );
+        // Phase 2: image bitmap (PNG + CF_DIB)
+        assert!(matches!(
+            writes[2][0].kind,
+            ClipboardFormatKind::ImagePng {
+                width: 24,
+                height: 18
+            }
+        ));
+        // Phase 3: t3 prefixed with "\n" so attachment-tray AI composers don't glue t2+t3!
+        assert_eq!(writes[3][0].kind, ClipboardFormatKind::PlainText);
+        assert_eq!(
+            String::from_utf8_lossy(&writes[3][0].bytes),
+            "\n最后给出优化建议"
+        );
+        // Stealth Paste restored USER_ORIG_CLIP cleanly AFTER final phase!
+        assert_eq!(io.state.lock().restores.len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&io.state.lock().current[0].bytes),
+            "USER_ORIG_CLIP"
+        );
+
+        // 2. Same mixed selection into Explorer coalesces Image1 (exported PNG) + File1 into 1 CF_HDROP!
+        let explorer = WindowSnapshot {
+            hwnd_raw: 102,
+            pid: 5002,
+            process_name: "explorer.exe".into(),
+            window_class: "CabinetWClass".into(),
+            window_title: "Folder".into(),
+            is_elevated: false,
+        };
+        let plan_exp = engine
+            .build_merge_plan(&[t1.id, f1.id, img1.id], "\n", false, None, Some(&explorer))
+            .unwrap();
+        assert_eq!(plan_exp.phases.len(), 2);
+        assert_eq!(plan_exp.phases[0].kind, PastePhaseKind::Text);
+        assert_eq!(plan_exp.phases[1].kind, PastePhaseKind::Files);
+        let exp_paths: Vec<&str> = std::str::from_utf8(&plan_exp.phases[1].payloads[0].bytes)
+            .unwrap()
+            .lines()
+            .collect();
+        assert_eq!(exp_paths.len(), 2);
+        assert_eq!(exp_paths[0], doc_path.to_string_lossy());
+        assert!(exp_paths[1].ends_with(".png"));
+    }
+
+    #[test]
+    fn mixed_paste_aborts_immediately_if_target_loses_foreground_mid_paste() {
+        let dir = tempdir().unwrap();
+        let io = MockClipboardIo::with_initial_text("ORIG");
+        // Allow only 2 phases to execute before simulating Alt+Tab away
+        let driver = MockPhasedDriver::new(Some(2));
+        let engine =
+            CoreEngine::open_with_backends(dir.path(), None, driver.clone(), io.clone()).unwrap();
+
+        let t1 = engine
+            .handle_captured_clipboard(text_capture("第一段", 1))
+            .unwrap()
+            .unwrap();
+        let img1 = engine
+            .handle_captured_clipboard(image_capture(make_test_png(30, 180, 90, 16, 16), 16, 16, 2))
+            .unwrap()
+            .unwrap();
+        let t2 = engine
+            .handle_captured_clipboard(text_capture("第二段", 3))
+            .unwrap()
+            .unwrap();
+
+        let wechat = WindowSnapshot {
+            hwnd_raw: 201,
+            pid: 6001,
+            process_name: "Weixin.exe".into(),
+            window_class: "Qt51514QWindowIcon".into(),
+            window_title: "微信".into(),
+            is_elevated: false,
+        };
+        let (summary, _) = engine
+            .merge_and_paste_items(&[t1.id, img1.id, t2.id], "\n", false, None, Some(&wechat), false)
+            .unwrap();
+        assert_eq!(
+            summary,
+            MergeResult::Mixed {
+                phases: 3,
+                delivered_phases: 2,
+                text_chars: 6,
+                images: 1,
+                files: 0,
+                omitted_duplicates: 0,
+            }
+        );
+        assert_eq!(io.state.lock().writes.len(), 2);
+    }
+
+    #[test]
+    fn multi_image_batch_uses_per_image_bitmap_for_chat_and_hdrop_for_explorer() {
+        let dir = tempdir().unwrap();
+        let io = MockClipboardIo::with_initial_text("ORIG");
+        let driver = MockPhasedDriver::new(None);
+        let engine =
+            CoreEngine::open_with_backends(dir.path(), None, driver.clone(), io.clone()).unwrap();
+
+        let img1 = engine
+            .handle_captured_clipboard(image_capture(make_test_png(255, 60, 60, 20, 20), 20, 20, 1))
+            .unwrap()
+            .unwrap();
+        let photo_path = dir.path().join("pic2.png");
+        fs::write(&photo_path, make_test_png(60, 120, 255, 22, 18)).unwrap();
+        let img2 = engine
+            .handle_captured_clipboard(file_capture(vec![photo_path.to_string_lossy().into_owned()]))
+            .unwrap()
+            .unwrap();
+
+        let qq = WindowSnapshot {
+            hwnd_raw: 301,
+            pid: 7001,
+            process_name: "QQ.exe".into(),
+            window_class: "Chrome_WidgetWin_1".into(),
+            window_title: "QQ".into(),
+            is_elevated: false,
+        };
+        let qq_plan = engine.build_image_batch_plan(&[img1.id, img2.id], Some(&qq)).unwrap();
+        assert_eq!(qq_plan.phases.len(), 2);
+        assert_eq!(qq_plan.phases[0].kind, PastePhaseKind::ImageBitmap);
+        assert_eq!(qq_plan.phases[1].kind, PastePhaseKind::ImageBitmap);
+
+        let explorer = WindowSnapshot {
+            hwnd_raw: 302,
+            pid: 7002,
+            process_name: "explorer.exe".into(),
+            window_class: "CabinetWClass".into(),
+            window_title: "Explorer".into(),
+            is_elevated: false,
+        };
+        let exp_plan = engine
+            .build_image_batch_plan(&[img1.id, img2.id], Some(&explorer))
+            .unwrap();
+        assert_eq!(exp_plan.phases.len(), 1);
+        assert_eq!(exp_plan.phases[0].kind, PastePhaseKind::Files);
+    }
+
+    #[test]
+    fn sequential_paste_handles_mixed_kinds_busy_retry_and_preserves_stealth_original() {
+        let dir = tempdir().unwrap();
+        let io = MockClipboardIo::with_initial_text("ORIGINAL_USER_CLIP");
+        let driver = MockPhasedDriver::new(None);
+        let engine =
+            CoreEngine::open_with_backends(dir.path(), None, driver.clone(), io.clone()).unwrap();
+        engine.update_config(|c| c.stealth_paste = true);
+
+        let t1 = engine
+            .handle_captured_clipboard(text_capture("第一项文本", 1))
+            .unwrap()
+            .unwrap();
+        let img1 = engine
+            .handle_captured_clipboard(image_capture(make_test_png(40, 140, 240, 16, 16), 16, 16, 2))
+            .unwrap()
+            .unwrap();
+        let fpath = dir.path().join("attach.txt");
+        fs::write(&fpath, "hello").unwrap();
+        let f1 = engine
+            .handle_captured_clipboard(file_capture(vec![fpath.to_string_lossy().into_owned()]))
+            .unwrap()
+            .unwrap();
+
+        let target = WindowSnapshot {
+            hwnd_raw: 401,
+            pid: 8001,
+            process_name: "ChatGPT.exe".into(),
+            window_class: "Chrome_WidgetWin_1".into(),
+            window_title: "ChatGPT".into(),
+            is_elevated: false,
+        };
+
+        assert_eq!(engine.start_sequential_paste(&[t1.id, img1.id, f1.id]).unwrap(), 3);
+
+        // Simulate persistent ClipboardBusy (> 2 retries = 3 failures) on first attempt:
+        // item MUST stay at the head of the queue (zero item loss!).
+        io.fail_next_writes(3);
+        assert!(engine.pop_and_paste_stack(Some(&target)).is_err());
+        assert_eq!(engine.paste_stack_len(), 3);
+
+        // Simulate transient ClipboardBusy (1 failure, succeeds on automatic retry!)
+        io.fail_next_writes(1);
+        assert!(matches!(
+            engine.pop_and_paste_stack(Some(&target)).unwrap(),
+            Some(PasteOutcome::Pasted { .. })
+        ));
+        assert_eq!(engine.paste_stack_len(), 2);
+        // After item 1, stealth restored ORIGINAL_USER_CLIP
+        assert_eq!(
+            String::from_utf8_lossy(&io.state.lock().current[0].bytes),
+            "ORIGINAL_USER_CLIP"
+        );
+
+        // Pop item 2 (Image) -> still restores ORIGINAL_USER_CLIP, NOT item 1!
+        assert!(matches!(
+            engine.pop_and_paste_stack(Some(&target)).unwrap(),
+            Some(PasteOutcome::Pasted { .. })
+        ));
+        assert_eq!(engine.paste_stack_len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&io.state.lock().current[0].bytes),
+            "ORIGINAL_USER_CLIP"
+        );
+
+        // Pop item 3 (File) -> completes stack and restores ORIGINAL_USER_CLIP!
+        assert!(matches!(
+            engine.pop_and_paste_stack(Some(&target)).unwrap(),
+            Some(PasteOutcome::Pasted { .. })
+        ));
+        assert_eq!(engine.paste_stack_len(), 0);
+        assert!(!clip_win32::hotkey::is_sequential_paste_armed());
+        assert_eq!(
+            String::from_utf8_lossy(&io.state.lock().current[0].bytes),
+            "ORIGINAL_USER_CLIP"
+        );
+
+        let writes = io.state.lock().writes.clone();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[0][0].kind, ClipboardFormatKind::PlainText);
+        assert!(matches!(writes[1][0].kind, ClipboardFormatKind::ImagePng { .. }));
+        assert_eq!(writes[2][0].kind, ClipboardFormatKind::FileList);
+    }
+
+    #[test]
+    fn final_phase_under_live_stealth_writes_concrete_clipboard_without_delayed_render_lock() {
+        let dir = tempdir().unwrap();
+        let io = MockClipboardIo::with_initial_text("ORIG_USER_TEXT");
+        let driver = MockPhasedDriver::new_live();
+        let engine =
+            CoreEngine::open_with_backends(dir.path(), None, driver.clone(), io.clone()).unwrap();
+        engine.update_config(|c| {
+            c.stealth_paste = true;
+            c.stealth_restore_delay_ms = 200;
+        });
+
+        let t1 = engine
+            .handle_captured_clipboard(text_capture("第一段", 1))
+            .unwrap()
+            .unwrap();
+        let img1 = engine
+            .handle_captured_clipboard(image_capture(make_test_png(220, 40, 40, 16, 16), 16, 16, 2))
+            .unwrap()
+            .unwrap();
+        let t2 = engine
+            .handle_captured_clipboard(text_capture("最终段", 3))
+            .unwrap()
+            .unwrap();
+
+        let edge = WindowSnapshot {
+            hwnd_raw: 101,
+            pid: 5001,
+            process_name: "msedge.exe".into(),
+            window_class: "Chrome_WidgetWin_1".into(),
+            window_title: "Edge".into(),
+            is_elevated: false,
+        };
+
+        // 1. Pure text single-phase stealth paste in live mode: monitor=false, no materialize race.
+        let (_, _) = engine
+            .merge_and_paste_items(&[t1.id, t2.id], "\n", false, None, Some(&edge), false)
+            .unwrap();
+        {
+            let st = io.state.lock();
+            assert_eq!(st.monitor_flags, vec![false]);
+            assert_eq!(st.materialize_calls, 0);
+        }
+        // Wait for first stealth restore to complete before running the next batch, so the
+        // second batch snapshots "ORIG_USER_TEXT" rather than the first batch's text!
+        for _ in 0..40 {
+            if io.state.lock().restores.len() >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(io.state.lock().restores.len(), 1);
+
+        // 2. Multi-phase mixed stealth paste in live mode: ONLY intermediate phases monitor,
+        // final phase (`is_last`) writes concrete data (`monitor = false`) with 0 materialize calls!
+        io.state.lock().monitor_flags.clear();
+        let (_, _) = engine
+            .merge_and_paste_items(&[t1.id, img1.id, t2.id], "\n", false, None, Some(&edge), false)
+            .unwrap();
+        {
+            let st = io.state.lock();
+            assert_eq!(st.monitor_flags, vec![true, true, false]);
+            assert_eq!(st.materialize_calls, 0);
+        }
+
+        // Wait for second async stealth restore to finish and verify original clipboard restored cleanly.
+        for _ in 0..40 {
+            if io.state.lock().restores.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st = io.state.lock();
+        assert_eq!(st.restores.len(), 2);
+        assert_eq!(
+            String::from_utf8_lossy(&st.current[0].bytes),
+            "ORIG_USER_TEXT"
+        );
+    }
+
+    /// Live interactive paste harness for real-app verification (Edge, Codex, WeChat, QQ, Notepad).
+    /// NEVER runs in normal `cargo test`; invoke explicitly with env vars:
+    /// `RUSTCLIP_LIVE_TEST_HWND=<hwnd> RUSTCLIP_LIVE_TEST_SCENARIO=<pure_text|text_image|image_text|text_file_image|multi_image|sequential_mixed>`
+    #[test]
+    #[ignore = "Live interactive test against an explicitly targeted real window HWND"]
+    fn live_paste_harness() {
+        let hwnd_raw: isize = std::env::var("RUSTCLIP_LIVE_TEST_HWND")
+            .expect("RUSTCLIP_LIVE_TEST_HWND must be set")
+            .parse()
+            .expect("invalid HWND");
+        let scenario = std::env::var("RUSTCLIP_LIVE_TEST_SCENARIO")
+            .unwrap_or_else(|_| "text_file_image".into());
+        let stealth = std::env::var("RUSTCLIP_LIVE_TEST_STEALTH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut _);
+        let src = clip_win32::process::inspect_hwnd_source(hwnd)
+            .expect("target HWND could not be inspected");
+        let target = WindowSnapshot {
+            hwnd_raw,
+            pid: src.pid,
+            process_name: src.process_name.clone(),
+            window_class: src.window_class.clone(),
+            window_title: src.window_title.clone(),
+            is_elevated: src.is_elevated,
+        };
+        println!(
+            "LIVE_HARNESS target: hwnd={} pid={} proc={} class={} title={:?} scenario={} stealth={}",
+            target.hwnd_raw,
+            target.pid,
+            target.process_name,
+            target.window_class,
+            target.window_title,
+            scenario,
+            stealth
+        );
+
+        let dir = tempdir().unwrap();
+        let engine = CoreEngine::open(dir.path()).unwrap();
+        engine.update_config(|c| c.stealth_paste = stealth);
+
+        let t1 = engine
+            .handle_captured_clipboard(text_capture("RustClip实测第一段：文本合并", 101))
+            .unwrap()
+            .unwrap();
+        let t2 = engine
+            .handle_captured_clipboard(text_capture("RustClip实测第二段：顺序验证", 102))
+            .unwrap()
+            .unwrap();
+        let t3 = engine
+            .handle_captured_clipboard(text_capture("RustClip实测第三段：结尾收口", 103))
+            .unwrap()
+            .unwrap();
+        let img1 = engine
+            .handle_captured_clipboard(image_capture(
+                make_test_png(235, 72, 62, 160, 100),
+                160,
+                100,
+                104,
+            ))
+            .unwrap()
+            .unwrap();
+        let img2_path = dir.path().join("rustclip_test_blue.png");
+        fs::write(&img2_path, make_test_png(48, 132, 245, 160, 100)).unwrap();
+        let img2_file = engine
+            .handle_captured_clipboard(file_capture(vec![
+                img2_path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap()
+            .unwrap();
+        let note_path = dir.path().join("rustclip_demo_note.txt");
+        fs::write(&note_path, "RustClip mixed file paste verification payload.\n").unwrap();
+        let file1 = engine
+            .handle_captured_clipboard(file_capture(vec![
+                note_path.to_string_lossy().into_owned(),
+            ]))
+            .unwrap()
+            .unwrap();
+
+        let started = Instant::now();
+        match scenario.as_str() {
+            "pure_text" => {
+                let res = engine
+                    .merge_and_paste_items(&[t1.id, t2.id, t3.id], "\n", false, None, Some(&target), false)
+                    .unwrap();
+                println!("RESULT pure_text ({:?}): {:?}", started.elapsed(), res);
+            }
+            "text_image" => {
+                let res = engine
+                    .merge_and_paste_items(&[t1.id, img1.id], "\n", false, None, Some(&target), false)
+                    .unwrap();
+                println!("RESULT text_image ({:?}): {:?}", started.elapsed(), res);
+            }
+            "image_text" => {
+                let res = engine
+                    .merge_and_paste_items(&[img1.id, t2.id], "\n", false, None, Some(&target), false)
+                    .unwrap();
+                println!("RESULT image_text ({:?}): {:?}", started.elapsed(), res);
+            }
+            "text_file_image" => {
+                let res = engine
+                    .merge_and_paste_items(
+                        &[t1.id, file1.id, img1.id, t3.id],
+                        "\n",
+                        false,
+                        None,
+                        Some(&target),
+                        false,
+                    )
+                    .unwrap();
+                println!("RESULT text_file_image ({:?}): {:?}", started.elapsed(), res);
+            }
+            "multi_image" => {
+                let res = engine
+                    .paste_image_batch(&[img1.id, img2_file.id], Some(&target))
+                    .unwrap();
+                println!("RESULT multi_image ({:?}): {:?}", started.elapsed(), res);
+            }
+            "sequential_mixed" => {
+                let n = engine
+                    .start_sequential_paste(&[t1.id, img1.id, file1.id, t3.id])
+                    .unwrap();
+                println!("SEQUENTIAL_START count={n}");
+                for step in 1..=n {
+                    let out = engine.pop_and_paste_stack(Some(&target)).unwrap();
+                    println!("SEQUENTIAL_STEP {step}/{n}: {:?}", out);
+                    std::thread::sleep(Duration::from_millis(550));
+                }
+            }
+            other => panic!("unknown scenario: {other}"),
+        }
+        // Keep temp files alive briefly while the target app finishes reading CF_HDROP.
+        std::thread::sleep(Duration::from_millis(900));
     }
 }

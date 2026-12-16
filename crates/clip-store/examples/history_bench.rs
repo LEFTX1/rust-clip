@@ -123,4 +123,38 @@ fn main() {
         idx.upsert(entry);
         idx.get_arc(100).unwrap().id
     });
+
+    // Persona recall benchmarks on 50,000+ items (inject 6 realistic needle items cleanly AFTER baseline checks!)
+    let mut seed_persona = |id: i64, kind: ItemKind, text: &str, app: &str| {
+        let mut it = item(id);
+        it.kind = kind;
+        it.preview_text = text.to_string();
+        it.source_app = Some(app.to_string());
+        it.last_used_at = id;
+        idx.upsert(it);
+    };
+    seed_persona(50_001, ItemKind::Text, "Q3产品评审会议纪要与差旅报销单 ¥12,800.50", "EXCEL.EXE");
+    seed_persona(50_002, ItemKind::Text, "#D97757", "Figma.exe");
+    seed_persona(50_003, ItemKind::Text, "SELECT id, amount FROM invoices WHERE status='paid'", "Code.exe");
+    seed_persona(50_004, ItemKind::Text, "测试联系人 138-0100-5678 https://www.bilibili.com/video/BV1xx411c7mD", "msedge.exe");
+    seed_persona(50_005, ItemKind::Text, "Error: ECONNREFUSED 192.0.2.10:5432 PostgreSQL pool", "WindowsTerminal.exe");
+
+    for (name, query) in [
+        ("pinyin_hyjy", "hyjy"),
+        ("pinyin_baoxiao", "baoxiao"),
+        ("color_orange", "橙色 色号"),
+        ("entity_sql", "sql"),
+        ("fmt_amount", "12800"),
+        ("range_gt10k", "金额 >10000"),
+        ("phone_norm", "13801005678"),
+        ("platform_bili", "b站"),
+        ("app_browser", "浏览器"),
+        ("typo_pg", "postgrsql"),
+    ] {
+        measure(name, || {
+            let q = ParsedQuery::parse(black_box(query), 50).unwrap();
+            let found = idx.search_arc(&q, false, true).unwrap();
+            found.len() as i64 * 1_000_000 + found.first().map_or(0, |it| it.id)
+        });
+    }
 }

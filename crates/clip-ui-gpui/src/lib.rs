@@ -42,7 +42,8 @@ pub fn run_gpui_app(
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 window_background: WindowBackgroundAppearance::Blurred,
-                focus: start_visible,
+                // Never steal foreground activation or cancel target caret on popup creation.
+                focus: false,
                 show: start_visible,
                 kind: WindowKind::PopUp,
                 is_movable: true,
