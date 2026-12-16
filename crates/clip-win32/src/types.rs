@@ -23,6 +23,17 @@ impl RectI32 {
     pub fn height(&self) -> i32 {
         (self.bottom - self.top).max(0)
     }
+
+    pub fn intersects(&self, other: RectI32) -> bool {
+        self.width() > 0
+            && self.height() > 0
+            && other.width() > 0
+            && other.height() > 0
+            && self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +140,11 @@ pub struct CaretAnchor {
     pub source: CaretSource,
     pub monitor_work_area: RectI32,
     pub dpi: u32,
+    /// Bounding rectangle (physical screen px) of the focused chat/input box,
+    /// when detected and within reasonable composer bounds (`None` for full-window
+    /// editors/documents or when undetected).
+    #[serde(default)]
+    pub input_box: Option<RectI32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

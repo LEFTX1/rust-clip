@@ -26,6 +26,7 @@ pub fn run_gpui_app(
         .with_assets(assets::RustClipAssets)
         .run(move |cx: &mut App| {
             ClipboardPopup::register_keybindings(cx);
+            clip_win32::caret::warm_uia_worker();
 
             let (mut width, mut height) = normal_size(engine.config().popup_size);
             if let Some(display) = cx.primary_display() {
