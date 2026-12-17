@@ -361,11 +361,27 @@ impl ClipboardPopup {
             return;
         }
         let summary = self.selection_summary();
-        if summary.is_all_files() || summary.is_all_images() || summary.supports_image_batch() {
+        let sep = self.current_separator(cx);
+        if summary.is_all_files() {
+            if let Ok((paths_text, _, omitted)) = self.engine.collect_merged_absolute_paths(
+                &self.selected_order,
+                &sep,
+                self.merge_dedup,
+                false,
+            ) {
+                let chars = paths_text.chars().count();
+                let lines = paths_text.lines().count().max(1);
+                let excerpt = multiline_excerpt(&paths_text, 320, 6);
+                self.merge_preview_cache = Some((excerpt, chars, lines, omitted));
+            } else {
+                self.merge_preview_cache = None;
+            }
+            return;
+        }
+        if summary.is_all_images() || summary.supports_image_batch() {
             self.merge_preview_cache = None;
             return;
         }
-        let sep = self.current_separator(cx);
         let is_mixed = summary.image_count > 0 || summary.file_count > 0;
         if is_mixed {
             let mut parts: Vec<String> = Vec::new();
@@ -601,6 +617,87 @@ impl ClipboardPopup {
                 cx.notify();
             });
         }).detach();
+    }
+
+    pub(super) fn execute_selected_file_paths(
+        &mut self,
+        copy_only: bool,
+        quote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_order.is_empty() {
+            return;
+        }
+        let ids = self.selected_order.clone();
+        let sep = self.current_separator(cx);
+        let dedup = self.merge_dedup;
+        let target = if copy_only {
+            None
+        } else {
+            self.resolve_paste_target()
+        };
+        let engine = Arc::clone(&self.engine);
+        if !copy_only {
+            self.prepare_window_for_paste(target.as_ref(), window, cx);
+        }
+        let task = cx.background_executor().spawn(async move {
+            let (text, count, omitted) =
+                engine.collect_merged_absolute_paths(&ids, &sep, dedup, quote)?;
+            let (_, outcome) = engine.merge_and_paste_items(
+                &ids,
+                &sep,
+                dedup,
+                Some(text),
+                target.as_ref(),
+                copy_only,
+            )?;
+            Ok::<_, clip_core::CoreError>((count, omitted, outcome))
+        });
+        let engine_toast = Arc::clone(&self.engine);
+        cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok((count, omitted, outcome)) => {
+                    if !copy_only
+                        && matches!(outcome, clip_win32::PasteOutcome::CopiedOnlyElevatedTarget { .. })
+                    {
+                        return;
+                    }
+                    let verb = if copy_only {
+                        "已复制"
+                    } else if quote {
+                        "已粘贴带引号路径"
+                    } else {
+                        "已粘贴绝对路径"
+                    };
+                    let msg = if omitted > 0 {
+                        format!("{verb}（{count} 个路径 · 已去重 {omitted} 项）")
+                    } else {
+                        format!("{verb}（{count} 个路径）")
+                    };
+                    if copy_only {
+                        let _ = this.update(cx, |view, cx| view.set_toast(msg, false, cx));
+                    } else {
+                        engine_toast.emit(CoreEvent::Toast {
+                            message: msg,
+                            is_warning: false,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("操作路径失败：{e}");
+                    if copy_only {
+                        let _ = this.update(cx, |view, cx| view.set_toast(msg, true, cx));
+                    } else {
+                        engine_toast.emit(CoreEvent::Toast {
+                            message: msg,
+                            is_warning: true,
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn handle_attachment_move(&mut self, ev: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1252,7 +1349,8 @@ impl ClipboardPopup {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_text_mode = !sum.is_all_files() && !sum.is_all_images() && !sum.supports_image_batch();
+        let is_text_mode = !sum.is_all_images() && !sum.supports_image_batch();
+        let has_files = sum.file_count > 0 && !sum.supports_image_batch();
         let sep_active = self.merge_sep;
         let dedup = self.merge_dedup;
         let total = sum.entries.len();
@@ -1417,6 +1515,47 @@ impl ClipboardPopup {
                         cx,
                     ))
                 })
+            })
+            .when(has_files, |v| {
+                let chip = |id: &'static str, label: &'static str, accent: bool| {
+                    div()
+                        .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if accent { theme.border_accent } else { theme.border })
+                        .bg(if accent { theme.accent_soft } else { theme.card_bg })
+                        .hover(move |s| s.bg(if accent { theme.pill_active } else { theme.card_hover }))
+                        .text_size(px(10.5))
+                        .font_weight(if accent {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if accent { theme.accent } else { theme.text_primary })
+                        .child(label)
+                };
+                v.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .child(chip("ms-paste-abs-paths", "粘贴绝对路径", true).on_click(cx.listener(
+                            |this, _, window, cx| this.execute_selected_file_paths(false, false, window, cx),
+                        )))
+                        .child(chip("ms-paste-quoted-paths", "粘贴带引号路径", false).on_click(cx.listener(
+                            |this, _, window, cx| this.execute_selected_file_paths(false, true, window, cx),
+                        )))
+                        .child(chip("ms-copy-abs-paths", "复制绝对路径", false).on_click(cx.listener(
+                            |this, _, window, cx| this.execute_selected_file_paths(true, false, window, cx),
+                        ))),
+                )
             })
             // Ordered selection list with up / down / remove
             .child(

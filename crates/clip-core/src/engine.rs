@@ -949,16 +949,12 @@ impl CoreEngine {
         }
 
         let is_media = payloads_contain_media(&payloads);
-        let extra_paths: Option<Vec<String>> = if item.kind == ItemKind::Files {
-            Some(
-                item.file_entries
-                    .iter()
-                    .map(|f| f.original_path.clone())
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        let extra_paths: Option<Vec<String>> =
+            if item.kind == ItemKind::Files && transform.is_none() {
+                Some(self.item_absolute_paths(&item))
+            } else {
+                None
+            };
         self.record_self_write_echo(&payloads, extra_paths.as_deref());
         let (written_seq, _) = self.write_clipboard_with_retry(&payloads, true, false)?;
         let _ = self.store.bump_use_count(item_id);
@@ -2153,6 +2149,78 @@ impl CoreEngine {
         Ok(out)
     }
 
+    pub fn item_absolute_paths(&self, item: &ClipItem) -> Vec<String> {
+        if item.kind != ItemKind::Files {
+            return Vec::new();
+        }
+        if let Ok(paths) = self.store.original_paths(item) {
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+        if let Some(f) = item.formats.iter().find(|f| f.format_kind == "file") {
+            if let Ok(bytes) = self.store.load_payload_bytes(item, f) {
+                let lines: Vec<String> = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !lines.is_empty() {
+                    return lines;
+                }
+            }
+        }
+        item.file_entries
+            .iter()
+            .map(|f| f.original_path.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Collect merged absolute file paths across selected file items in order.
+    pub fn collect_merged_absolute_paths(
+        &self,
+        item_ids: &[i64],
+        separator: &str,
+        dedup: bool,
+        quote: bool,
+    ) -> Result<(String, usize, usize)> {
+        let mut paths = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut omitted = 0usize;
+        for &id in item_ids {
+            let Ok(item) = self.store.get_item(id) else {
+                continue;
+            };
+            if item.kind != ItemKind::Files {
+                continue;
+            }
+            for raw in self.item_absolute_paths(&item) {
+                if raw.is_empty() {
+                    continue;
+                }
+                if dedup && !seen.insert(raw.to_ascii_lowercase()) {
+                    omitted += 1;
+                    continue;
+                }
+                let formatted = if quote {
+                    let unquoted = raw.trim_matches('"');
+                    format!("\"{unquoted}\"")
+                } else {
+                    raw
+                };
+                paths.push(formatted);
+            }
+        }
+        if paths.is_empty() {
+            return Err(CoreError::Other("所选记录没有可用的文件绝对路径".into()));
+        }
+        let count = paths.len();
+        Ok((paths.join(separator), count, omitted))
+    }
+
     pub fn load_item_text(&self, item: &ClipItem) -> Result<String> {
         if let Some(f) = item.formats.iter().find(|f| f.format_kind == "text") {
             let bytes = self.store.load_payload_bytes(item, f)?;
@@ -2160,6 +2228,12 @@ impl CoreEngine {
         }
         if item.is_encrypted {
             return Ok(self.store.reveal_vault_preview(item.id)?);
+        }
+        if item.kind == ItemKind::Files {
+            let paths = self.item_absolute_paths(item);
+            if !paths.is_empty() {
+                return Ok(paths.join("\n"));
+            }
         }
         Ok(item.preview_text.clone())
     }
@@ -3478,5 +3552,83 @@ mod tests {
         }
         // Keep temp files alive briefly while the target app finishes reading CF_HDROP.
         std::thread::sleep(Duration::from_millis(900));
+    }
+
+    #[test]
+    fn file_items_paste_and_transform_original_absolute_paths() {
+        let dir = tempdir().unwrap();
+        let engine =
+            CoreEngine::open_with_driver(dir.path(), None, Arc::new(DummyPasteDriver)).unwrap();
+
+        // Multi-file copy (like 9 Explorer files) whose preview_text is a summary ("... 等 9 个文件")
+        let paths_9: Vec<String> = (1..=9)
+            .map(|i| format!(r"E:\videos\2026-12-17 15-48-{i:02}.mp4"))
+            .collect();
+        let multi = engine
+            .handle_captured_clipboard(file_capture(paths_9.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(multi.preview_text.contains("等 9 个文件"));
+
+        // PlainText transform (`粘贴绝对路径` / Shift+Enter) must emit all 9 real paths, NOT preview_text!
+        let plain_payloads = engine
+            .build_writeback_payloads(&multi, Some(TransformKind::PlainText))
+            .unwrap();
+        assert_eq!(plain_payloads.len(), 1);
+        assert_eq!(plain_payloads[0].kind, ClipboardFormatKind::PlainText);
+        assert_eq!(
+            String::from_utf8_lossy(&plain_payloads[0].bytes),
+            paths_9.join("\n")
+        );
+
+        // QuotedPaths wraps each path (essential for filenames containing spaces)
+        let quoted_payloads = engine
+            .build_writeback_payloads(&multi, Some(TransformKind::QuotedPaths))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&quoted_payloads[0].bytes)
+                .starts_with(r#""E:\videos\2026-12-17 15-48-01.mp4""#)
+        );
+
+        // PathToWsl & PathToForwardSlash work cleanly across all lines
+        let wsl_payloads = engine
+            .build_writeback_payloads(&multi, Some(TransformKind::PathToWsl))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&wsl_payloads[0].bytes)
+                .starts_with("/mnt/e/videos/2026-12-17 15-48-01.mp4\n")
+        );
+
+        // Bulk >10 files (metadata stores only 3 file_entries, full list lives in "file" payload)
+        let paths_12: Vec<String> = (1..=12)
+            .map(|i| format!(r"D:\archive\batch {i:02}.mkv"))
+            .collect();
+        let bulk = engine
+            .handle_captured_clipboard(file_capture(paths_12.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bulk.file_entries.len(), 3);
+        let bulk_plain = engine
+            .build_writeback_payloads(&bulk, Some(TransformKind::PlainText))
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&bulk_plain[0].bytes),
+            paths_12.join("\n")
+        );
+
+        // Merging multiple file cards collects & deduplicates all absolute paths cleanly
+        let extra = engine
+            .handle_captured_clipboard(file_capture(vec![
+                r"E:\videos\2026-12-17 15-48-01.mp4".into(),
+                r"E:\videos\extra clip.mp4".into(),
+            ]))
+            .unwrap()
+            .unwrap();
+        let (merged_paths, count, omitted) = engine
+            .collect_merged_absolute_paths(&[multi.id, extra.id], "\n", true, false)
+            .unwrap();
+        assert_eq!(count, 10);
+        assert_eq!(omitted, 1);
+        assert!(merged_paths.ends_with(r"E:\videos\extra clip.mp4"));
     }
 }

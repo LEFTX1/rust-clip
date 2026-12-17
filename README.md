@@ -113,7 +113,7 @@ cargo build --release --locked -p clip-app
 | **加密本机账号库与动态 2FA** | 独立加密存储于 `accounts.v1`（默认 Windows DPAPI 当前用户自动解锁，可选叠加 600,000 轮 PBKDF2-HMAC-SHA256 主密码），**零常驻内存、离开即清零 RAM**；支持多格式粘贴导入、Edge/Chrome 密码 CSV 定向匹配、RFC 6238 动态 TOTP 验证码与 **仅驻留内存的 `Win+V` 顶部三合一快速登录条**。 |
 | **热插拔多账号额度插件** | 内置原生 `Codex`（`codex app-server --stdio`）与 `Antigravity`（`agy usage --json`）双窗（`5h` + `1w`）热插拔额度监控插件，并兼容自定义静态 `*.quota.json` 快照；支持周限隔离、最早解锁时间排序、手动标记周限排除与最佳接力账号推荐。 |
 | **云端版本检查与原子级自更新** | 设置页内置更新卡片、更新日志预览与顶部更新徽标（6 小时静默缓存检查 + 手动「检查更新」/「一键拉取更新」），同时提供 `rust-clip update check` / `apply` CLI 子命令；请求严格锁定 `https://api.github.com/repos/LEFTX1/rust-clip` 与 GitHub 官方下载域名（自动兼容代理），预编译包强制校验 `SHA256SUMS.txt` 与 PE 魔数后以 `.old` 原子热替换重启（启动自动清理旧 `.old`），或安全检出干净 Git/源码包编译更新并完整保留 `%LOCALAPPDATA%\rust-clip` 数据。 |
-| **智能文本变换、粘贴队列与只读 MCP** | URL 追踪参数清理、HTML → Markdown、JSON 格式化、Windows ↔ WSL 路径互转、JWT 离线解码、色卡预览；内存级连续粘贴队列（Paste Stack）；默认关闭的本地只读 MCP Server，强制隔离保险箱与独立账号库并自动脱敏敏感凭证。 |
+| **智能文本变换、文件绝对路径、粘贴队列与只读 MCP** | URL 追踪参数清理、HTML → Markdown、JSON 格式化、Windows ↔ WSL 路径互转、**文件条目一键粘贴/复制绝对路径（含带引号、正斜杠 `/`、WSL 路径与多选路径合贴）**、JWT 离线解码、色卡预览；内存级连续粘贴队列（Paste Stack）；默认关闭的本地只读 MCP Server，强制隔离保险箱与独立账号库并自动脱敏敏感凭证。 |
 
 <details>
 <summary>展开详细使用说明 · Detailed Guides（AI Agent 多图粘贴 / 账号库与 CSV 导入 / 额度插件 JSON 规范 / 数据与容量策略）</summary>
@@ -174,7 +174,7 @@ cargo build --release --locked -p clip-app
 | :--- | :--- |
 | `Win + V` | 以非激活模式唤起或隐藏 RustClip 浮窗（优先贴合当前聊天/输入框上方、其次下方或左右侧避让展开，非输入区指针居左对齐首条卡片），保留当前编辑器 / 浏览器 / 聊天框光标焦点（可在设置中关闭接管） |
 | `Enter` / 单击卡片 | 零焦点丢失快速粘贴或恢复目标窗口并粘贴到原位置（支持多选分阶段混排合并；焦点失效时降级为仅复制） |
-| `Shift + Enter` | 以纯文本格式粘贴 |
+| `Shift + Enter` | 以纯文本格式粘贴（选中文件/多文件条目时直接粘贴完整绝对路径） |
 | `Ctrl` 轻按 / `Ctrl + M` | 进入或退出多选模式（也支持长按卡片 0.32s / `Ctrl + 点击`） |
 | `Ctrl + F` | 展开或收起搜索框并按需切换至前台原生中文 IME（支持拼音、自然时间、语义实体、数值区间与正则 `/.../`） |
 | `Ctrl + L` | 钉住当前浮窗，适合连续粘贴 |

@@ -1,5 +1,5 @@
 use crate::error::{Result, StoreError};
-use crate::models::{ColorFamily, DetectedMetadata};
+use crate::models::{ColorFamily, DetectedMetadata, ItemKind};
 use chrono::{DateTime, Local, TimeZone};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,7 @@ pub enum TransformKind {
     PathToForwardSlash,
     PathToBackslash,
     PathToWsl,
+    QuotedPaths,
     TrimAndDedupeLines,
     TimestampToHuman,
     ExtractUrls,
@@ -85,6 +86,7 @@ impl TransformKind {
             Self::PathToForwardSlash => "路径 → 正斜杠 (/)",
             Self::PathToBackslash => "路径 → 反斜杠 (\\)",
             Self::PathToWsl => "路径 ↔ WSL (/mnt/)",
+            Self::QuotedPaths => "带引号路径",
             Self::TrimAndDedupeLines => "按行去空去重",
             Self::TimestampToHuman => "时间戳 → 可读时间",
             Self::ExtractUrls => "提取全部链接",
@@ -92,6 +94,15 @@ impl TransformKind {
             Self::LowerCase => "全部小写",
             Self::Base64Decode => "Base64 解码",
             Self::Base64Encode => "Base64 编码",
+        }
+    }
+
+    /// Context-aware Chinese action label for a card item kind (e.g. files paste as absolute paths).
+    pub fn label_zh_for(&self, kind: ItemKind) -> &'static str {
+        if kind == ItemKind::Files && matches!(self, Self::PlainText) {
+            "粘贴绝对路径"
+        } else {
+            self.label_zh()
         }
     }
 }
@@ -123,6 +134,7 @@ pub fn apply_transform(
         TransformKind::PathToForwardSlash => Ok(text.replace('\\', "/")),
         TransformKind::PathToBackslash => Ok(text.replace('/', "\\")),
         TransformKind::PathToWsl => Ok(convert_windows_wsl_path(text)),
+        TransformKind::QuotedPaths => Ok(quote_path_lines(text)),
         TransformKind::TrimAndDedupeLines => {
             let mut seen = HashSet::new();
             let mut out = Vec::new();
@@ -150,6 +162,23 @@ pub fn apply_transform(
     }
 }
 
+/// Suggest smart transformations for a specific item kind and its precomputed metadata.
+pub fn suggested_transforms_for(
+    kind: ItemKind,
+    meta: &DetectedMetadata,
+    has_html: bool,
+) -> Vec<TransformKind> {
+    if kind == ItemKind::Files {
+        return vec![
+            TransformKind::PlainText,
+            TransformKind::QuotedPaths,
+            TransformKind::PathToForwardSlash,
+            TransformKind::PathToWsl,
+        ];
+    }
+    suggested_transforms(meta, has_html)
+}
+
 /// Suggest the most relevant smart transformations for an item based on its precomputed metadata.
 pub fn suggested_transforms(meta: &DetectedMetadata, has_html: bool) -> Vec<TransformKind> {
     let mut out = vec![TransformKind::PlainText];
@@ -167,6 +196,7 @@ pub fn suggested_transforms(meta: &DetectedMetadata, has_html: bool) -> Vec<Tran
         out.push(TransformKind::UrlDecode);
     }
     if meta.is_file_path {
+        out.push(TransformKind::QuotedPaths);
         out.push(TransformKind::PathToForwardSlash);
         out.push(TransformKind::PathToBackslash);
         out.push(TransformKind::PathToWsl);
@@ -668,7 +698,23 @@ fn strip_url_tracking(text: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-fn convert_windows_wsl_path(text: &str) -> String {
+fn quote_path_lines(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let unquoted = if line.len() >= 2 && line.starts_with('"') && line.ends_with('"') {
+                &line[1..line.len() - 1]
+            } else {
+                line
+            };
+            format!("\"{unquoted}\"")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn convert_single_windows_wsl_path(text: &str) -> String {
     let t = text.trim().trim_matches('"');
     let bytes = t.as_bytes();
     // Windows C:\foo\bar -> /mnt/c/foo/bar
@@ -694,6 +740,18 @@ fn convert_windows_wsl_path(text: &str) -> String {
         }
     }
     t.replace('\\', "/")
+}
+
+fn convert_windows_wsl_path(text: &str) -> String {
+    if !text.contains('\n') && !text.contains('\r') {
+        return convert_single_windows_wsl_path(text);
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(convert_single_windows_wsl_path)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn extract_urls(text: &str) -> Vec<String> {
@@ -955,6 +1013,20 @@ mod tests {
         assert_eq!(wsl, "/mnt/c/Projects/rust-clip");
         let win = apply_transform(TransformKind::PathToWsl, &wsl, None).unwrap();
         assert_eq!(win, r"C:\Projects\rust-clip");
+
+        let multi_paths = "E:\\video\\clip 01.mp4\nE:\\video\\clip 02.mp4";
+        assert_eq!(
+            apply_transform(TransformKind::QuotedPaths, multi_paths, None).unwrap(),
+            "\"E:\\video\\clip 01.mp4\"\n\"E:\\video\\clip 02.mp4\""
+        );
+        assert_eq!(
+            apply_transform(TransformKind::PathToWsl, multi_paths, None).unwrap(),
+            "/mnt/e/video/clip 01.mp4\n/mnt/e/video/clip 02.mp4"
+        );
+        let file_tfs = suggested_transforms_for(ItemKind::Files, &DetectedMetadata::default(), false);
+        assert_eq!(file_tfs[0], TransformKind::PlainText);
+        assert_eq!(file_tfs[0].label_zh_for(ItemKind::Files), "粘贴绝对路径");
+        assert!(file_tfs.contains(&TransformKind::QuotedPaths));
 
         let expanded = expand_snippet_variables(
             "id={{uuid}} clip={{clipboard}} date={{date}}",

@@ -23,8 +23,8 @@ use clip_core::{CoreEngine, CoreEvent, LiveSystemServices};
 use clip_store::FeedFilter;
 use clip_store::auth_preview::{self, AuthPreview};
 use clip_store::{
-    ClipItem, ItemKind, SnippetRecord, StoreStats, TransformKind, decode_jwt_preview,
-    expand_snippet_variables, suggested_transforms,
+    ClipItem, ItemKind, SnippetRecord, TransformKind, decode_jwt_preview,
+    expand_snippet_variables, suggested_transforms_for, StoreStats,
 };
 use multiselect::{ImageAction, MergeSeparator};
 use clip_win32::caret::{compute_popup_position, detect_caret_anchor};
@@ -3162,10 +3162,12 @@ impl ClipboardPopup {
             } else {
                 self.load_full_text_cached(&item)
             };
+            let is_files = item.kind == ItemKind::Files;
+            let file_path_count = item.meta.bulk_count.max(item.file_entries.len()).max(1);
             let transforms = if auth {
                 Vec::new()
             } else {
-                suggested_transforms(&item.meta, has_html)
+                suggested_transforms_for(item.kind, &item.meta, has_html)
             };
             let jwt_opt = if item.meta.is_jwt {
                 decode_jwt_preview(&full_txt)
@@ -3225,18 +3227,19 @@ impl ClipboardPopup {
                         },
                     )
                     .when(
-                        matches!(item.kind, ItemKind::Text | ItemKind::RichText)
-                            && full_txt.chars().count() > 90,
+                        (matches!(item.kind, ItemKind::Text | ItemKind::RichText)
+                            && full_txt.chars().count() > 90)
+                            || (is_files && !full_txt.is_empty()),
                         |el| {
                             el.child(
                                 div()
-                                    .max_h(px(120.0))
+                                    .max_h(if is_files { px(84.0) } else { px(120.0) })
                                     .overflow_hidden()
-                                    .when(item.meta.is_json || item.meta.is_jwt, |e| {
+                                    .when(item.meta.is_json || item.meta.is_jwt || is_files, |e| {
                                         e.font_family("Consolas")
                                     })
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.0))
+                                    .text_size(if is_files { px(10.5) } else { px(11.5) })
+                                    .line_height(if is_files { px(15.5) } else { px(17.0) })
                                     .text_color(theme.text_secondary)
                                     .child(
                                         jwt_opt
@@ -3255,26 +3258,82 @@ impl ClipboardPopup {
                             .gap(px(4.5))
                             .when(has_image_preview, |el| el.child(self.save_image_button(item_id, theme, cx)))
                             .children(transforms.into_iter().map(|tf| {
+                                let primary_file_path =
+                                    is_files && tf == TransformKind::PlainText;
+                                let label = tf.label_zh_for(item.kind);
                                 div()
                                     .id(SharedString::from(format!("act-tf-{item_id}-{tf:?}")))
                                     .px(px(7.5))
                                     .py(px(3.5))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .bg(theme.card_bg)
+                                    .bg(if primary_file_path {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.card_bg
+                                    })
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(if primary_file_path {
+                                        theme.border_accent
+                                    } else {
+                                        theme.border
+                                    })
                                     .hover(move |s| {
-                                        s.bg(theme.card_hover).border_color(theme.border_hover)
+                                        if primary_file_path {
+                                            s.bg(theme.pill_active)
+                                        } else {
+                                            s.bg(theme.card_hover).border_color(theme.border_hover)
+                                        }
                                     })
                                     .text_size(px(10.5))
-                                    .text_color(theme.text_primary)
+                                    .font_weight(if primary_file_path {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if primary_file_path {
+                                        theme.accent
+                                    } else {
+                                        theme.text_primary
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.execute_paste_item(item_id, Some(tf), window, cx);
                                     }))
-                                    .child(tf.label_zh())
+                                    .child(label)
                             }))
+                            .when(is_files && !auth, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("act-copy-path-{item_id}")))
+                                        .px(px(7.5))
+                                        .py(px(3.5))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .hover(move |s| s.bg(theme.card_hover))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_primary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this
+                                                .engine
+                                                .copy_only(item_id, Some(TransformKind::PlainText))
+                                                .is_ok()
+                                            {
+                                                let msg = if file_path_count > 1 {
+                                                    format!("已复制 {file_path_count} 个绝对路径（可按 Ctrl+V 粘贴）")
+                                                } else {
+                                                    "已复制绝对路径（可按 Ctrl+V 粘贴）".into()
+                                                };
+                                                this.set_toast(msg, false, cx);
+                                            }
+                                        }))
+                                        .child("复制路径"),
+                                )
+                            })
                             .when_some(jwt_opt, |el, (pretty_jwt, _)| {
                                 el.child(
                                     div()

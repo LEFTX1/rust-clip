@@ -32,7 +32,7 @@ pub use snapshot::{
 pub use transforms::{
     TransformKind, apply_transform, classify_color_family, decode_jwt_preview,
     detect_smart_metadata, expand_snippet_variables, html_to_markdown, looks_like_secret,
-    suggested_transforms,
+    suggested_transforms, suggested_transforms_for,
 };
 
 /// Fast SIMD BLAKE3 digest helper shared with `clip-core`.
