@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::io::{Error, ErrorKind, Result};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\RustClip.Control.v1";
@@ -7,13 +8,7 @@ pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\RustClip.Control.v1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Ping,
-    ShowPopup,
-    HidePopup,
-    TogglePopup,
-    PasteStackPop,
-    Status,
-    Quit,
+    Ping, ShowPopup, HidePopup, TogglePopup, PasteStackPop, Status, Quit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,44 +21,32 @@ pub struct IpcResponse {
 
 impl IpcResponse {
     pub fn ok(message: impl Into<String>) -> Self {
-        Self {
-            ok: true,
-            message: message.into(),
-            data: None,
-        }
+        Self { ok: true, message: message.into(), data: None }
     }
-
     pub fn err(message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            message: message.into(),
-            data: None,
-        }
+        Self { ok: false, message: message.into(), data: None }
     }
 }
 
-/// Try sending a single JSON-line control command to an already-running `rust-clip` instance.
-pub async fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> std::io::Result<IpcResponse> {
-    let mut client = ClientOptions::new().open(pipe_name)?;
-    let mut line = serde_json::to_string(cmd)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, val: &T) -> Result<()> {
+    let mut line = serde_json::to_string(val).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
     line.push('\n');
-    client.write_all(line.as_bytes()).await?;
-    client.flush().await?;
+    w.write_all(line.as_bytes()).await?;
+    w.flush().await
+}
 
-    let mut reader = BufReader::new(client);
+/// Try sending a single JSON-line control command to an already-running `rust-clip` instance.
+pub async fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse> {
+    let mut client = ClientOptions::new().open(pipe_name)?;
+    write_json_line(&mut client, cmd).await?;
     let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await?;
-    serde_json::from_str(&resp_line)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    BufReader::new(client).read_line(&mut resp_line).await?;
+    serde_json::from_str(&resp_line).map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
 
 /// Synchronous wrapper for CLI / single-instance startup handoff.
 pub fn try_send_command_sync(cmd: &IpcCommand) -> Option<IpcResponse> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     rt.block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_millis(400),
@@ -82,44 +65,30 @@ where
 {
     let handler = std::sync::Arc::new(handler);
     let mut first = true;
-
     loop {
-        let server = {
-            let mut opts = ServerOptions::new();
-            if first {
-                opts.first_pipe_instance(true);
-                first = false;
-            }
-            match opts.create(&pipe_name) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, pipe = %pipe_name, "failed to create named pipe server");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
-                }
+        let mut opts = ServerOptions::new();
+        if std::mem::take(&mut first) { opts.first_pipe_instance(true); }
+        let server = match opts.create(&pipe_name) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, pipe = %pipe_name, "failed to create named pipe server");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
             }
         };
-
         if let Err(e) = server.connect().await {
             tracing::debug!(error = %e, "named pipe accept error");
             continue;
         }
-
         let h = handler.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(server);
             let mut line = String::new();
             if reader.read_line(&mut line).await.is_ok() && !line.trim().is_empty() {
-                let resp = match serde_json::from_str::<IpcCommand>(line.trim()) {
-                    Ok(cmd) => h(cmd),
-                    Err(e) => IpcResponse::err(format!("invalid command: {e}")),
-                };
-                if let Ok(mut out) = serde_json::to_string(&resp) {
-                    out.push('\n');
-                    let mut stream = reader.into_inner();
-                    let _ = stream.write_all(out.as_bytes()).await;
-                    let _ = stream.flush().await;
-                }
+                let resp = serde_json::from_str::<IpcCommand>(line.trim())
+                    .map(&*h)
+                    .unwrap_or_else(|e| IpcResponse::err(format!("invalid command: {e}")));
+                let _ = write_json_line(&mut reader.into_inner(), &resp).await;
             }
         });
     }

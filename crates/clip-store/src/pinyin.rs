@@ -1,9 +1,6 @@
 //! Pure-Rust compact Mandarin Pinyin & Initials recall engine (zero external crates).
-//!
 //! Covers all 6,763 GB2312 simplified Chinese characters plus common modern/tech characters
-//! and curated polyphones (`行`, `长`, `重`, `会`, `绿`, etc.).
-//! Lookup is O(1) via a 42 KiB flat BMP CJK table initialized lazily on first use.
-
+//! and curated polyphones (`行`, `长`, `重`, `会`, `绿`, etc.). O(1) 42 KiB flat BMP CJK table.
 use memchr::memmem;
 use std::sync::OnceLock;
 
@@ -22,11 +19,8 @@ pub fn is_pinyin_query(s: &str) -> bool {
 
 #[inline]
 pub(crate) fn ascii_bigram_index(a: u8, b: u8) -> Option<usize> {
-    if a.is_ascii_lowercase() && b.is_ascii_lowercase() {
-        Some(((a - b'a') as usize) * 26 + (b - b'a') as usize)
-    } else {
-        None
-    }
+    (a.is_ascii_lowercase() && b.is_ascii_lowercase())
+        .then(|| ((a - b'a') as usize) * 26 + (b - b'a') as usize)
 }
 
 fn cjk_table() -> &'static [u16; CJK_LEN] {
@@ -34,21 +28,16 @@ fn cjk_table() -> &'static [u16; CJK_LEN] {
     TABLE.get_or_init(|| {
         let mut tbl = vec![0u16; CJK_LEN].into_boxed_slice();
         for (idx, &(_, chars)) in PINYIN_GROUPS.iter().enumerate() {
-            let code = (idx + 1) as u16;
             for ch in chars.chars() {
                 let cp = ch as u32;
-                if (CJK_START..=CJK_END).contains(&cp) {
-                    tbl[(cp - CJK_START) as usize] = code;
-                }
+                if (CJK_START..=CJK_END).contains(&cp) { tbl[(cp - CJK_START) as usize] = (idx + 1) as u16; }
             }
         }
         for &(ch, _) in POLYPHONES {
             let cp = ch as u32;
             if (CJK_START..=CJK_END).contains(&cp) {
                 let slot = &mut tbl[(cp - CJK_START) as usize];
-                if *slot != 0 {
-                    *slot |= POLY_FLAG;
-                }
+                if *slot != 0 { *slot |= POLY_FLAG; }
             }
         }
         tbl.try_into().expect("CJK table length matches CJK_LEN")
@@ -59,71 +48,39 @@ fn cjk_table() -> &'static [u16; CJK_LEN] {
 #[inline]
 pub fn lookup(ch: char) -> Option<(&'static str, Option<&'static str>)> {
     let cp = ch as u32;
-    if !(CJK_START..=CJK_END).contains(&cp) {
-        return None;
-    }
+    if !(CJK_START..=CJK_END).contains(&cp) { return None; }
     let raw = cjk_table()[(cp - CJK_START) as usize];
-    if raw == 0 {
-        return None;
-    }
-    let idx = (raw & INDEX_MASK) as usize - 1;
-    let primary = PINYIN_GROUPS[idx].0;
-    let alt = if (raw & POLY_FLAG) != 0 {
-        POLYPHONES
-            .binary_search_by_key(&ch, |&(c, _)| c)
-            .ok()
-            .map(|i| POLYPHONES[i].1)
-    } else {
-        None
-    };
+    if raw == 0 { return None; }
+    let primary = PINYIN_GROUPS[(raw & INDEX_MASK) as usize - 1].0;
+    let alt = (raw & POLY_FLAG != 0)
+        .then(|| POLYPHONES.binary_search_by_key(&ch, |&(c, _)| c).ok().map(|i| POLYPHONES[i].1))
+        .flatten();
     Some((primary, alt))
 }
 
-/// Encode all CJK runs in `text` into compact `(syllables, initials)` strings.
-///
-/// - Contiguous CJK segments are separated by `'|'`.
-/// - Inside a segment, syllables are space-separated (`"hui yi ji yao"`), with polyphones as `"xing/hang"`.
-/// - `initials` holds concatenated first letters (`"hyjy"`), plus up to 3 alternate variants for polyphones
-///   whose initial differs (`"yx|yh"` for `"银行"`).
-/// - Pure-ASCII inputs return two empty strings with zero heap allocation.
+/// Encode CJK runs into `(syllables, initials)` strings (`'|'` separates runs, `' '` syllables, `'/'` polyphones).
+/// Pure-ASCII inputs return two empty strings with zero heap allocation.
 pub fn encode_text(text: &str) -> (String, String) {
-    if text.is_ascii() {
-        return (String::new(), String::new());
-    }
-    let mut syllables = String::new();
-    let mut initials = String::new();
-    let mut in_run = false;
-    let mut seg_primary = String::new();
-    let mut seg_alts: Vec<(usize, u8)> = Vec::new();
+    if text.is_ascii() { return (String::new(), String::new()); }
+    let (mut syllables, mut initials, mut seg_primary) = (String::new(), String::new(), String::new());
+    let (mut in_run, mut seg_alts) = (false, Vec::<(usize, u8)>::new());
 
     let flush_seg = |initials: &mut String, seg_primary: &mut String, seg_alts: &mut Vec<(usize, u8)>| {
-        if seg_primary.is_empty() {
-            return;
-        }
-        if !initials.is_empty() {
-            initials.push('|');
-        }
+        if seg_primary.is_empty() { return; }
+        if !initials.is_empty() { initials.push('|'); }
         initials.push_str(seg_primary);
         if !seg_alts.is_empty() {
-            // Emit a small bounded set of alternate initial strings for polyphones (e.g. 银行 -> yx|yh).
             let mut variant = seg_primary.as_bytes().to_vec();
             for &(pos, alt_b) in seg_alts.iter().take(3) {
-                let prev = variant[pos];
-                variant[pos] = alt_b;
+                let prev = std::mem::replace(&mut variant[pos], alt_b);
                 initials.push('|');
-                if let Ok(s) = std::str::from_utf8(&variant) {
-                    initials.push_str(s);
-                }
+                if let Ok(s) = std::str::from_utf8(&variant) { initials.push_str(s); }
                 variant[pos] = prev;
             }
-            if seg_alts.len() >= 2 && seg_alts.len() <= 3 {
-                for &(pos, alt_b) in seg_alts.iter() {
-                    variant[pos] = alt_b;
-                }
+            if (2..=3).contains(&seg_alts.len()) {
+                for &(pos, alt_b) in seg_alts.iter() { variant[pos] = alt_b; }
                 initials.push('|');
-                if let Ok(s) = std::str::from_utf8(&variant) {
-                    initials.push_str(s);
-                }
+                if let Ok(s) = std::str::from_utf8(&variant) { initials.push_str(s); }
             }
         }
         seg_primary.clear();
@@ -133,83 +90,43 @@ pub fn encode_text(text: &str) -> (String, String) {
     for ch in text.chars() {
         if let Some((prim, alt)) = lookup(ch) {
             if !in_run {
-                if !syllables.is_empty() {
-                    syllables.push('|');
-                }
+                if !syllables.is_empty() { syllables.push('|'); }
                 in_run = true;
-            } else {
-                syllables.push(' ');
-            }
+            } else { syllables.push(' '); }
             syllables.push_str(prim);
-            if let Some(a) = alt {
-                syllables.push('/');
-                syllables.push_str(a);
-            }
-            let pos = seg_primary.len();
-            let p0 = prim.as_bytes()[0];
+            if let Some(a) = alt { syllables.push('/'); syllables.push_str(a); }
+            let (pos, p0) = (seg_primary.len(), prim.as_bytes()[0]);
             seg_primary.push(p0 as char);
-            if let Some(a) = alt {
-                let a0 = a.as_bytes()[0];
-                if a0 != p0 && seg_alts.len() < 4 {
-                    seg_alts.push((pos, a0));
-                }
+            if let Some(a0) = alt.map(|a| a.as_bytes()[0]).filter(|&a0| a0 != p0 && seg_alts.len() < 4) {
+                seg_alts.push((pos, a0));
             }
         } else if in_run {
             flush_seg(&mut initials, &mut seg_primary, &mut seg_alts);
             in_run = false;
         }
     }
-    if in_run {
-        flush_seg(&mut initials, &mut seg_primary, &mut seg_alts);
-    }
-
+    if in_run { flush_seg(&mut initials, &mut seg_primary, &mut seg_alts); }
     (syllables, initials)
 }
 
 #[inline]
 fn set_bg(bits: &mut [u64; 11], a: u8, b: u8) {
-    if let Some(idx) = ascii_bigram_index(a, b) {
-        bits[idx >> 6] |= 1u64 << (idx & 63);
-    }
+    if let Some(idx) = ascii_bigram_index(a, b) { bits[idx >> 6] |= 1u64 << (idx & 63); }
 }
 
 /// Populate an 88-byte stack bitset (`[u64; 11]`, 676 ASCII letter bigrams) from encoded Pinyin.
 pub fn collect_pinyin_bigrams(syllables: &str, initials: &str, bits: &mut [u64; 11]) {
-    // 1. Initials bigrams within each '|' segment
     for seg in initials.split('|') {
-        let bytes = seg.as_bytes();
-        for w in bytes.windows(2) {
-            set_bg(bits, w[0], w[1]);
-        }
+        for w in seg.as_bytes().windows(2) { set_bg(bits, w[0], w[1]); }
     }
-
-    // 2. Syllable intra-word and cross-syllable bigrams within each '|' segment
     for seg in syllables.split('|') {
-        let mut prev_ends: [u8; 2] = [0; 2];
-        let mut prev_count = 0usize;
-        for token in seg.split(' ') {
-            if token.is_empty() {
-                continue;
-            }
-            let mut cur_ends: [u8; 2] = [0; 2];
-            let mut cur_count = 0usize;
-            for variant in token.split('/') {
-                let b = variant.as_bytes();
-                if b.is_empty() {
-                    continue;
-                }
-                for w in b.windows(2) {
-                    set_bg(bits, w[0], w[1]);
-                }
-                for &pe in &prev_ends[..prev_count] {
-                    set_bg(bits, pe, b[0]);
-                }
-                // Cross-syllable from initial of previous syllable? Initials pass already covers initial+initial;
-                // mixed full+initial (e.g. "huiyijy") also joins prev last char -> next first char, already added above!
-                if cur_count < 2 {
-                    cur_ends[cur_count] = b[b.len() - 1];
-                    cur_count += 1;
-                }
+        let (mut prev_ends, mut prev_count) = ([0u8; 2], 0usize);
+        for token in seg.split(' ').filter(|t| !t.is_empty()) {
+            let (mut cur_ends, mut cur_count) = ([0u8; 2], 0usize);
+            for b in token.split('/').map(str::as_bytes).filter(|b| !b.is_empty()) {
+                for w in b.windows(2) { set_bg(bits, w[0], w[1]); }
+                for &pe in &prev_ends[..prev_count] { set_bg(bits, pe, b[0]); }
+                if cur_count < 2 { cur_ends[cur_count] = b[b.len() - 1]; cur_count += 1; }
             }
             prev_ends = cur_ends;
             prev_count = cur_count;
@@ -217,148 +134,53 @@ pub fn collect_pinyin_bigrams(syllables: &str, initials: &str, bits: &mut [u64; 
     }
 }
 
-/// Match a lowercase ASCII Pinyin/initials query against encoded `(syllables, initials)`.
-///
-/// Supports:
-/// - Pure initials (`"hyjy"` -> `"会议纪要"`, `"jt"` -> `"截图"`, `"wx"` -> `"微信"`, `"yh"` -> `"银行"`)
-/// - Full Pinyin (`"huiyi"`, `"baoxiao"`, `"yinhang"`, `"lvse"`, `"luse"`)
-/// - Mixed full + trailing initials (`"huiyijy"`, `"baoxiaod"`)
-/// - Zero mid-syllable false positives (`"uiy"` will NOT match `"hui yi"`).
+/// Match a lowercase ASCII Pinyin/initials/mixed query against encoded `(syllables, initials)`.
 pub fn matches_pinyin(syllables: &str, initials: &str, query_lower: &str) -> bool {
-    if query_lower.len() < 2 || (syllables.is_empty() && initials.is_empty()) {
-        return false;
-    }
+    if query_lower.len() < 2 || (syllables.is_empty() && initials.is_empty()) { return false; }
     let qb = query_lower.as_bytes();
-    if !initials.is_empty() && memmem::find(initials.as_bytes(), qb).is_some() {
-        return true;
-    }
-    if syllables.is_empty() {
-        return false;
-    }
-    for seg in syllables.split('|') {
-        if matches_segment_syllables(seg, qb) {
-            return true;
-        }
-    }
-    false
+    if !initials.is_empty() && memmem::find(initials.as_bytes(), qb).is_some() { return true; }
+    !syllables.is_empty() && syllables.split('|').any(|seg| {
+        let toks: Vec<(&str, Option<&str>)> = seg.split(' ').filter(|s| !s.is_empty())
+            .map(|t| t.split_once('/').map_or((t, None), |(p, a)| (p, Some(a)))).collect();
+        (0..toks.len()).any(|s| match_span_end(&toks, s, qb, false).is_some())
+    })
 }
 
-fn matches_segment_syllables(seg: &str, query: &[u8]) -> bool {
-    // Collect slices of syllable tokens in this contiguous CJK segment (bounded stack array fast-path).
-    let tokens: Vec<&str> = seg.split(' ').filter(|s| !s.is_empty()).collect();
-    if tokens.is_empty() {
-        return false;
-    }
-    for start in 0..tokens.len() {
-        if match_from_token(&tokens, start, query, false) {
-            return true;
-        }
-    }
-    false
-}
-
-fn match_from_token(tokens: &[&str], idx: usize, rem: &[u8], matched_any: bool) -> bool {
-    if rem.is_empty() {
-        return true;
-    }
-    if idx >= tokens.len() {
-        return false;
-    }
-    let tok = tokens[idx];
-    for variant in tok.split('/') {
-        let vb = variant.as_bytes();
-        if vb.is_empty() || vb[0] != rem[0] {
-            continue;
-        }
-        // Case A: Full syllable consumed, continue with next token
-        if rem.len() >= vb.len() && &rem[..vb.len()] == vb {
-            if match_from_token(tokens, idx + 1, &rem[vb.len()..], true) {
-                return true;
-            }
-        }
-        // Case B: Remaining query is a prefix of this final syllable (require >=3 chars or already matched >=1 syllable
-        // so 2-char queries like "go"/"hu" don't falsely match "gong"/"hui"!).
-        if (matched_any || rem.len() >= 3) && rem.len() < vb.len() && &vb[..rem.len()] == rem {
-            return true;
-        }
-        // Case C: Single initial matched, continue with next token (supports "hyjy" / "huiyijy")
-        if rem.len() > 1 && match_from_token(tokens, idx + 1, &rem[1..], true) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Find the exact CJK phrase in `text` that matched `query_lower` (used only for display match reasons).
+/// Find the exact CJK phrase in `text` that matched `query_lower` (for display match reasons).
 pub fn find_matched_cjk_excerpt(text: &str, query_lower: &str) -> Option<String> {
-    if !is_pinyin_query(query_lower) || text.is_ascii() {
-        return None;
-    }
+    if !is_pinyin_query(query_lower) || text.is_ascii() { return None; }
     let qb = query_lower.as_bytes();
-    let mut run_chars: Vec<char> = Vec::new();
-    let mut run_tokens: Vec<(&'static str, Option<&'static str>)> = Vec::new();
-
-    let try_match_run = |chars: &[char], toks: &[(&'static str, Option<&'static str>)]| -> Option<String> {
-        if chars.is_empty() {
-            return None;
-        }
-        // Try matching starting at each char in the run and return the shortest matching CJK span.
-        for start in 0..chars.len() {
-            if let Some(end) = match_span_end(toks, start, qb, false) {
-                let excerpt: String = chars[start..end].iter().collect();
-                if !excerpt.is_empty() {
-                    return Some(excerpt);
-                }
-            }
-        }
-        None
+    let (mut run_chars, mut run_tokens) = (Vec::new(), Vec::new());
+    let try_run = |chars: &[char], toks: &[(&str, Option<&str>)]| {
+        (0..chars.len()).find_map(|s| {
+            let end = match_span_end(toks, s, qb, false)?;
+            let ex: String = chars[s..end].iter().collect();
+            (!ex.is_empty()).then_some(ex)
+        })
     };
-
     for ch in text.chars() {
-        if let Some(pair) = lookup(ch) {
-            run_chars.push(ch);
-            run_tokens.push(pair);
-        } else if !run_chars.is_empty() {
-            if let Some(found) = try_match_run(&run_chars, &run_tokens) {
-                return Some(found);
-            }
+        if let Some(pair) = lookup(ch) { run_chars.push(ch); run_tokens.push(pair); }
+        else if !run_chars.is_empty() {
+            if let Some(found) = try_run(&run_chars, &run_tokens) { return Some(found); }
             run_chars.clear();
             run_tokens.clear();
         }
     }
-    try_match_run(&run_chars, &run_tokens)
+    try_run(&run_chars, &run_tokens)
 }
 
-fn match_span_end(
-    toks: &[(&'static str, Option<&'static str>)],
-    idx: usize,
-    rem: &[u8],
-    matched_any: bool,
-) -> Option<usize> {
-    if rem.is_empty() {
-        return Some(idx);
-    }
-    if idx >= toks.len() {
-        return None;
-    }
-    let (p, a) = toks[idx];
-    for variant in [Some(p), a].into_iter().flatten() {
-        let vb = variant.as_bytes();
-        if vb.is_empty() || vb[0] != rem[0] {
-            continue;
-        }
+fn match_span_end(toks: &[(&str, Option<&str>)], idx: usize, rem: &[u8], matched_any: bool) -> Option<usize> {
+    if rem.is_empty() { return Some(idx); }
+    let &(p, a) = toks.get(idx)?;
+    for vb in [Some(p), a].into_iter().flatten().map(str::as_bytes) {
+        if vb.first() != Some(&rem[0]) { continue; }
         if rem.len() >= vb.len() && &rem[..vb.len()] == vb {
-            if let Some(end) = match_span_end(toks, idx + 1, &rem[vb.len()..], true) {
-                return Some(end);
-            }
+            if let Some(end) = match_span_end(toks, idx + 1, &rem[vb.len()..], true) { return Some(end); }
         }
-        if (matched_any || rem.len() >= 3) && rem.len() < vb.len() && &vb[..rem.len()] == rem {
-            return Some(idx + 1);
-        }
+        // Require >=3 chars or an earlier matched syllable so "go"/"hu" don't falsely match "gong"/"hui".
+        if (matched_any || rem.len() >= 3) && rem.len() < vb.len() && &vb[..rem.len()] == rem { return Some(idx + 1); }
         if rem.len() > 1 {
-            if let Some(end) = match_span_end(toks, idx + 1, &rem[1..], true) {
-                return Some(end);
-            }
+            if let Some(end) = match_span_end(toks, idx + 1, &rem[1..], true) { return Some(end); }
         }
     }
     None
@@ -768,65 +590,16 @@ const PINYIN_GROUPS: &[(&str, &str)] = &[
 ];
 
 const POLYPHONES: &[(char, &str)] = &[
-    ('乐', "yue"),
-    ('了', "liao"),
-    ('会', "kuai"),
-    ('传', "zhuan"),
-    ('便', "pian"),
-    ('区', "ou"),
-    ('单', "shan"),
-    ('卡', "qia"),
-    ('厦', "xia"),
-    ('参', "shen"),
-    ('和', "huo"),
-    ('地', "de"),
-    ('埋', "man"),
-    ('奇', "ji"),
-    ('女', "nu"),
-    ('宿', "xiu"),
-    ('履', "lu"),
-    ('差', "chai"),
-    ('弹', "dan"),
-    ('律', "lu"),
-    ('得', "dei"),
-    ('折', "she"),
-    ('掠', "lue"),
-    ('提', "di"),
-    ('数', "shuo"),
-    ('旅', "lu"),
-    ('曾', "zeng"),
-    ('朝', "zhao"),
-    ('查', "zha"),
-    ('校', "jiao"),
-    ('模', "mu"),
-    ('泊', "po"),
-    ('滤', "lu"),
-    ('率', "shuai"),
-    ('略', "lue"),
-    ('盛', "cheng"),
-    ('省', "xing"),
-    ('着', "zhao"),
-    ('秘', "bi"),
-    ('系', "ji"),
-    ('给', "ji"),
-    ('绿', "lu"),
-    ('落', "la"),
-    ('薄', "bo"),
-    ('藏', "zang"),
-    ('虐', "nue"),
-    ('血', "xie"),
-    ('行', "hang"),
-    ('觉', "jiao"),
-    ('角', "jue"),
-    ('解', "xie"),
-    ('调', "diao"),
-    ('还', "huan"),
-    ('都', "du"),
-    ('重', "chong"),
-    ('铝', "lu"),
-    ('长', "zhang"),
-    ('降', "xiang"),
-    ('露', "lou"),
+    ('乐', "yue"), ('了', "liao"), ('会', "kuai"), ('传', "zhuan"), ('便', "pian"), ('区', "ou"),
+    ('单', "shan"), ('卡', "qia"), ('厦', "xia"), ('参', "shen"), ('和', "huo"), ('地', "de"),
+    ('埋', "man"), ('奇', "ji"), ('女', "nu"), ('宿', "xiu"), ('履', "lu"), ('差', "chai"),
+    ('弹', "dan"), ('律', "lu"), ('得', "dei"), ('折', "she"), ('掠', "lue"), ('提', "di"),
+    ('数', "shuo"), ('旅', "lu"), ('曾', "zeng"), ('朝', "zhao"), ('查', "zha"), ('校', "jiao"),
+    ('模', "mu"), ('泊', "po"), ('滤', "lu"), ('率', "shuai"), ('略', "lue"), ('盛', "cheng"),
+    ('省', "xing"), ('着', "zhao"), ('秘', "bi"), ('系', "ji"), ('给', "ji"), ('绿', "lu"),
+    ('落', "la"), ('薄', "bo"), ('藏', "zang"), ('虐', "nue"), ('血', "xie"), ('行', "hang"),
+    ('觉', "jiao"), ('角', "jue"), ('解', "xie"), ('调', "diao"), ('还', "huan"), ('都', "du"),
+    ('重', "chong"), ('铝', "lu"), ('长', "zhang"), ('降', "xiang"), ('露', "lou"),
 ];
 
 #[cfg(test)]
@@ -835,32 +608,13 @@ mod tests {
 
     #[test]
     fn encodes_and_matches_full_initials_and_polyphones() {
-        let (syl, init) = encode_text("2026年Q3会议纪要与差旅报销单");
-        assert!(matches_pinyin(&syl, &init, "hyjy"));
-        assert!(matches_pinyin(&syl, &init, "huiyi"));
-        assert!(matches_pinyin(&syl, &init, "huiyijiyao"));
-        assert!(matches_pinyin(&syl, &init, "huiyijy"));
-        assert!(matches_pinyin(&syl, &init, "baoxiao"));
-        assert!(matches_pinyin(&syl, &init, "clbx"));
+        let s1 = "2026年Q3会议纪要与差旅报销单";
+        let (syl, init) = encode_text(s1);
+        for q in ["hyjy", "huiyi", "huiyijiyao", "huiyijy", "baoxiao", "clbx"] { assert!(matches_pinyin(&syl, &init, q), "{q}"); }
         assert!(!matches_pinyin(&syl, &init, "uiy"));
-        assert_eq!(
-            find_matched_cjk_excerpt("2026年Q3会议纪要与差旅报销单", "hyjy").as_deref(),
-            Some("会议纪要")
-        );
-        assert_eq!(
-            find_matched_cjk_excerpt("2026年Q3会议纪要与差旅报销单", "baoxiao").as_deref(),
-            Some("报销")
-        );
-
+        assert_eq!(find_matched_cjk_excerpt(s1, "hyjy").as_deref(), Some("会议纪要"));
+        assert_eq!(find_matched_cjk_excerpt(s1, "baoxiao").as_deref(), Some("报销"));
         let (syl2, init2) = encode_text("微信截图与银行重做长图绿色方案");
-        assert!(matches_pinyin(&syl2, &init2, "wx"));
-        assert!(matches_pinyin(&syl2, &init2, "jt"));
-        assert!(matches_pinyin(&syl2, &init2, "yh"));
-        assert!(matches_pinyin(&syl2, &init2, "yinhang"));
-        assert!(matches_pinyin(&syl2, &init2, "cz"));
-        assert!(matches_pinyin(&syl2, &init2, "chongzuo"));
-        assert!(matches_pinyin(&syl2, &init2, "changtu"));
-        assert!(matches_pinyin(&syl2, &init2, "lvse"));
-        assert!(matches_pinyin(&syl2, &init2, "luse"));
+        for q in ["wx", "jt", "yh", "yinhang", "cz", "chongzuo", "changtu", "lvse", "luse"] { assert!(matches_pinyin(&syl2, &init2, q), "{q}"); }
     }
 }

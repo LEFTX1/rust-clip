@@ -705,10 +705,12 @@ dependencies = [
 name = "clip-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clip-store",
  "clip-win32",
  "crossbeam-channel",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

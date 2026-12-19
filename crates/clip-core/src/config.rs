@@ -32,6 +32,10 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        const BLACKLIST: &[&str] = &[
+            "keepass.exe", "keepassxc.exe", "bitwarden.exe", "1password.exe",
+            "enpass.exe", "lastpass.exe", "dashlane.exe",
+        ];
         Self {
             scroll_speed: 2,
             popup_size: None,
@@ -45,15 +49,7 @@ impl Default for AppConfig {
             file_snapshot_budget_mb: 2048,
             max_hot_items: 50_000,
             max_age_days: 365,
-            app_blacklist: vec![
-                "keepass.exe".into(),
-                "keepassxc.exe".into(),
-                "bitwarden.exe".into(),
-                "1password.exe".into(),
-                "enpass.exe".into(),
-                "lastpass.exe".into(),
-                "dashlane.exe".into(),
-            ],
+            app_blacklist: BLACKLIST.iter().map(|s| (*s).to_string()).collect(),
             skip_detected_secrets: false,
             backdrop: "acrylic".into(),
             dark_mode: true,
@@ -67,11 +63,9 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn default_data_dir() -> PathBuf {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            PathBuf::from(local).join("rust-clip")
-        } else {
-            PathBuf::from(".rust-clip-data")
-        }
+        std::env::var("LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("rust-clip"))
+            .unwrap_or_else(|_| PathBuf::from(".rust-clip-data"))
     }
 
     pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -79,8 +73,7 @@ impl AppConfig {
     }
 
     pub fn load_or_default(data_dir: &Path) -> Self {
-        let path = Self::config_path(data_dir);
-        match fs::read_to_string(&path) {
+        match fs::read_to_string(Self::config_path(data_dir)) {
             Ok(raw) => {
                 let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
                 // Migrate only the old shipped default. Preserve explicit smaller caps.
@@ -99,27 +92,19 @@ impl AppConfig {
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(data_dir)?;
-        let path = Self::config_path(data_dir);
         let tmp = data_dir.join(".config.json.tmp");
         let content = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(&tmp, content)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        fs::rename(&tmp, Self::config_path(data_dir))
     }
 
     pub fn is_app_blacklisted(&self, process_name: &str) -> bool {
-        let lower = process_name.to_ascii_lowercase();
-        self.app_blacklist
-            .iter()
-            .any(|b| b.to_ascii_lowercase() == lower)
+        self.app_blacklist.iter().any(|b| b.eq_ignore_ascii_case(process_name))
     }
 
     pub fn retention_policy(&self) -> RetentionPolicy {
-        RetentionPolicy {
-            max_hot_items: self.max_hot_items,
-            max_age_days: self.max_age_days,
-        }
+        RetentionPolicy { max_hot_items: self.max_hot_items, max_age_days: self.max_age_days }
     }
 }
 
@@ -131,15 +116,12 @@ mod popup_size_tests {
     fn old_settings_and_custom_popup_dimensions_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(AppConfig::config_path(dir.path()), r#"{"capture_paused":true}"#).unwrap();
-        let mut config = AppConfig::load_or_default(dir.path());
-        assert_eq!(config.popup_size, None);
-        assert_eq!(config.scroll_speed, 2);
-        config.scroll_speed = 4;
-        config.popup_size = Some([452, 810]);
-        config.save(dir.path()).unwrap();
+        let mut cfg = AppConfig::load_or_default(dir.path());
+        assert_eq!((cfg.popup_size, cfg.scroll_speed), (None, 2));
+        (cfg.scroll_speed, cfg.popup_size) = (4, Some([452, 810]));
+        cfg.save(dir.path()).unwrap();
         let restored = AppConfig::load_or_default(dir.path());
         assert!(restored.capture_paused);
-        assert_eq!(restored.scroll_speed, 4);
-        assert_eq!(restored.popup_size, Some([452, 810]));
+        assert_eq!((restored.scroll_speed, restored.popup_size), (4, Some([452, 810])));
     }
 }

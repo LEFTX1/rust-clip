@@ -8,31 +8,14 @@ pub const RUST_CLIP_INPUT_TAG: usize = 0x5243_4C50; // "RCLP"
 pub const RUST_CLIP_IGNORE_FORMAT: &str = "RustClip.InternalWrite";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RectI32 {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
+pub struct RectI32 { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 
 impl RectI32 {
-    pub fn width(&self) -> i32 {
-        (self.right - self.left).max(0)
-    }
-
-    pub fn height(&self) -> i32 {
-        (self.bottom - self.top).max(0)
-    }
-
-    pub fn intersects(&self, other: RectI32) -> bool {
-        self.width() > 0
-            && self.height() > 0
-            && other.width() > 0
-            && other.height() > 0
-            && self.left < other.right
-            && self.right > other.left
-            && self.top < other.bottom
-            && self.bottom > other.top
+    pub fn width(&self) -> i32 { (self.right - self.left).max(0) }
+    pub fn height(&self) -> i32 { (self.bottom - self.top).max(0) }
+    pub fn intersects(&self, o: RectI32) -> bool {
+        self.width() > 0 && self.height() > 0 && o.width() > 0 && o.height() > 0
+            && self.left < o.right && self.right > o.left && self.top < o.bottom && self.bottom > o.top
     }
 }
 
@@ -47,12 +30,7 @@ pub struct SourceAppInfo {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrivacyFlags {
-    pub exclude_monitor: bool,
-    pub can_include_history: bool,
-    pub can_upload_cloud: bool,
-    pub viewer_ignore: bool,
-}
+pub struct PrivacyFlags { pub exclude_monitor: bool, pub can_include_history: bool, pub can_upload_cloud: bool, pub viewer_ignore: bool }
 
 impl PrivacyFlags {
     /// Returns true if the clipboard content should be completely excluded from history.
@@ -62,13 +40,7 @@ impl PrivacyFlags {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ClipboardFormatKind {
-    PlainText,
-    Html,
-    Rtf,
-    ImagePng { width: u32, height: u32 },
-    FileList,
-}
+pub enum ClipboardFormatKind { PlainText, Html, Rtf, ImagePng { width: u32, height: u32 }, FileList }
 
 impl ClipboardFormatKind {
     pub fn tag(&self) -> &'static str {
@@ -83,10 +55,7 @@ impl ClipboardFormatKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardPayload {
-    pub kind: ClipboardFormatKind,
-    pub bytes: Vec<u8>,
-}
+pub struct ClipboardPayload { pub kind: ClipboardFormatKind, pub bytes: Vec<u8> }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedClipboard {
@@ -101,36 +70,22 @@ pub struct CapturedClipboard {
 impl CapturedClipboard {
     pub fn plain_text(&self) -> Option<&str> {
         self.payloads.iter().find_map(|p| {
-            if matches!(p.kind, ClipboardFormatKind::PlainText) {
-                std::str::from_utf8(&p.bytes).ok()
-            } else {
-                None
-            }
+            matches!(p.kind, ClipboardFormatKind::PlainText).then(|| std::str::from_utf8(&p.bytes).ok()).flatten()
         })
     }
 
     pub fn image_png(&self) -> Option<(&[u8], u32, u32)> {
-        self.payloads.iter().find_map(|p| {
-            if let ClipboardFormatKind::ImagePng { width, height } = p.kind {
-                Some((p.bytes.as_slice(), width, height))
-            } else {
-                None
-            }
+        self.payloads.iter().find_map(|p| match p.kind {
+            ClipboardFormatKind::ImagePng { width, height } => Some((p.bytes.as_slice(), width, height)),
+            _ => None,
         })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.payloads.is_empty() && self.file_paths.is_empty()
-    }
+    pub fn is_empty(&self) -> bool { self.payloads.is_empty() && self.file_paths.is_empty() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CaretSource {
-    UiaTextPattern2,
-    GuiThreadInfo,
-    CursorFallback,
-    ForegroundCenterFallback,
-}
+pub enum CaretSource { UiaTextPattern2, GuiThreadInfo, CursorFallback, ForegroundCenterFallback }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaretAnchor {
@@ -140,19 +95,13 @@ pub struct CaretAnchor {
     pub source: CaretSource,
     pub monitor_work_area: RectI32,
     pub dpi: u32,
-    /// Bounding rectangle (physical screen px) of the focused chat/input box,
-    /// when detected and within reasonable composer bounds (`None` for full-window
-    /// editors/documents or when undetected).
+    /// Bounding rectangle (physical screen px) of the focused chat/input box, when detected.
     #[serde(default)]
     pub input_box: Option<RectI32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotkeyEvent {
-    TogglePopup,
-    PasteStackPop,
-    OutsideClickDismiss,
-}
+pub enum HotkeyEvent { TogglePopup, PasteStackPop, OutsideClickDismiss }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSnapshot {
@@ -165,28 +114,14 @@ pub struct WindowSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PasteKeyChord {
-    CtrlV,
-    CtrlShiftV,
-    ShiftInsert,
-}
+pub enum PasteKeyChord { CtrlV, CtrlShiftV, ShiftInsert }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteOutcome {
-    Pasted {
-        chord: PasteKeyChord,
-        focus_restored: bool,
-    },
-    CopiedOnlyElevatedTarget {
-        process_name: String,
-    },
+    Pasted { chord: PasteKeyChord, focus_restored: bool },
+    CopiedOnlyElevatedTarget { process_name: String },
     ClipboardWriteOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemBackdrop {
-    Auto,
-    Mica,
-    Acrylic,
-    MicaAlt,
-}
+pub enum SystemBackdrop { Auto, Mica, Acrylic, MicaAlt }

@@ -10,11 +10,8 @@ pub struct PasteStackEntry {
     pub preview: String,
 }
 
-/// FIFO sequential paste queue (`Paste Stack`) for filling forms and batch pasting.
-///
-/// Preserves an optional pre-session clipboard snapshot so Stealth Paste can restore the
-/// user's original clipboard cleanly across rapid sequential pops without capturing an
-/// intermediate queue item as the "original" clipboard.
+/// FIFO sequential paste queue (`Paste Stack`) preserving an optional pre-session clipboard
+/// snapshot so Stealth Paste restores the original clipboard across rapid sequential pops.
 #[derive(Debug, Default)]
 pub struct PasteStack {
     inner: Mutex<VecDeque<Arc<PasteStackEntry>>>,
@@ -23,36 +20,23 @@ pub struct PasteStack {
 }
 
 impl PasteStack {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn push(&self, item_id: i64, preview: String) {
         let mut q = self.inner.lock();
-        if q.len() >= 100 {
-            q.pop_front();
-        }
+        if q.len() >= 100 { q.pop_front(); }
         q.push_back(Arc::new(PasteStackEntry { item_id, preview }));
     }
 
     pub fn set_session_restore(&self, payloads: Option<Vec<ClipboardPayload>>) {
         *self.session_restore.lock() = payloads;
     }
-
-    pub fn session_restore(&self) -> Option<Vec<ClipboardPayload>> {
-        self.session_restore.lock().clone()
-    }
-
-    pub fn take_session_restore(&self) -> Option<Vec<ClipboardPayload>> {
-        self.session_restore.lock().take()
-    }
+    pub fn session_restore(&self) -> Option<Vec<ClipboardPayload>> { self.session_restore.lock().clone() }
+    pub fn take_session_restore(&self) -> Option<Vec<ClipboardPayload>> { self.session_restore.lock().take() }
 
     // Keep the head on a failed write. Never hold the UI queue lock over I/O,
     // and don't accidentally consume a replacement after a clear or overflow.
-    pub fn try_consume<T, E>(
-        &self,
-        paste: impl FnOnce(&PasteStackEntry) -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
+    pub fn try_consume<T, E>(&self, paste: impl FnOnce(&PasteStackEntry) -> Result<T, E>) -> Result<Option<T>, E> {
         Ok(self.try_consume_with_remaining(paste)?.map(|(out, _)| out))
     }
 
@@ -63,37 +47,22 @@ impl PasteStack {
         paste: impl FnOnce(&PasteStackEntry) -> Result<T, E>,
     ) -> Result<Option<(T, usize)>, E> {
         let _single = self.consumer.lock();
-        let Some(entry) = self.inner.lock().front().cloned() else {
-            return Ok(None);
-        };
+        let Some(entry) = self.inner.lock().front().cloned() else { return Ok(None); };
         let outcome = paste(&entry)?;
-        let mut queue = self.inner.lock();
-        if queue.front().is_some_and(|e| Arc::ptr_eq(e, &entry)) {
-            queue.pop_front();
-        }
-        let remaining = queue.len();
-        Ok(Some((outcome, remaining)))
+        let mut q = self.inner.lock();
+        if q.front().is_some_and(|e| Arc::ptr_eq(e, &entry)) { q.pop_front(); }
+        Ok(Some((outcome, q.len())))
     }
 
     pub fn snapshot(&self) -> Vec<PasteStackEntry> {
-        self.inner
-            .lock()
-            .iter()
-            .map(|e| e.as_ref().clone())
-            .collect()
+        self.inner.lock().iter().map(|e| e.as_ref().clone()).collect()
     }
 
     pub fn remove_at(&self, index: usize) -> Option<PasteStackEntry> {
         let mut q = self.inner.lock();
-        if index < q.len() {
-            let removed = q.remove(index).map(|e| e.as_ref().clone());
-            if q.is_empty() {
-                *self.session_restore.lock() = None;
-            }
-            removed
-        } else {
-            None
-        }
+        let removed = (index < q.len()).then(|| q.remove(index).map(|e| e.as_ref().clone()))?;
+        if q.is_empty() { *self.session_restore.lock() = None; }
+        removed
     }
 
     pub fn clear(&self) {
@@ -105,19 +74,12 @@ impl PasteStack {
     pub fn replace_all(&self, entries: Vec<PasteStackEntry>) {
         let mut q = self.inner.lock();
         q.clear();
-        for e in entries.into_iter().take(100) {
-            q.push_back(Arc::new(e));
-        }
+        q.extend(entries.into_iter().take(100).map(Arc::new));
         *self.session_restore.lock() = None;
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.lock().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.lock().is_empty()
-    }
+    pub fn len(&self) -> usize { self.inner.lock().len() }
+    pub fn is_empty(&self) -> bool { self.inner.lock().is_empty() }
 }
 
 #[cfg(test)]
@@ -131,14 +93,7 @@ mod tests {
         q.push(7, "text".into());
         assert!(q.try_consume(|_| Err::<(), _>("busy")).is_err());
         assert_eq!(q.len(), 1);
-        assert_eq!(
-            q.try_consume(|e| {
-                q.clear();
-                q.push(7, "text".into());
-                Ok::<_, ()>(e.item_id)
-            }),
-            Ok(Some(7))
-        );
+        assert_eq!(q.try_consume(|e| { q.clear(); q.push(7, "text".into()); Ok::<_, ()>(e.item_id) }), Ok(Some(7)));
         assert_eq!(q.len(), 1);
         assert_eq!(q.try_consume(|e| Ok::<_, ()>(e.item_id)), Ok(Some(7)));
         assert!(q.is_empty());
@@ -148,34 +103,15 @@ mod tests {
     fn session_restore_snapshot_persists_across_pops_and_clears_on_reset() {
         let q = PasteStack::new();
         q.replace_all(vec![
-            PasteStackEntry {
-                item_id: 1,
-                preview: "a".into(),
-            },
-            PasteStackEntry {
-                item_id: 2,
-                preview: "b".into(),
-            },
+            PasteStackEntry { item_id: 1, preview: "a".into() },
+            PasteStackEntry { item_id: 2, preview: "b".into() },
         ]);
-        let orig = vec![ClipboardPayload {
-            kind: ClipboardFormatKind::PlainText,
-            bytes: b"original-clipboard".to_vec(),
-        }];
+        let orig = vec![ClipboardPayload { kind: ClipboardFormatKind::PlainText, bytes: b"original-clipboard".to_vec() }];
         q.set_session_restore(Some(orig.clone()));
         assert_eq!(q.session_restore(), Some(orig.clone()));
-
-        let (_, rem1) = q
-            .try_consume_with_remaining(|e| Ok::<_, ()>(e.item_id))
-            .unwrap()
-            .unwrap();
-        assert_eq!(rem1, 1);
+        assert_eq!(q.try_consume_with_remaining(|e| Ok::<_, ()>(e.item_id)).unwrap().unwrap().1, 1);
         assert_eq!(q.session_restore(), Some(orig.clone()));
-
-        let (_, rem2) = q
-            .try_consume_with_remaining(|e| Ok::<_, ()>(e.item_id))
-            .unwrap()
-            .unwrap();
-        assert_eq!(rem2, 0);
+        assert_eq!(q.try_consume_with_remaining(|e| Ok::<_, ()>(e.item_id)).unwrap().unwrap().1, 0);
         assert_eq!(q.take_session_restore(), Some(orig));
         assert!(q.session_restore().is_none());
     }
