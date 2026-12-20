@@ -4,15 +4,16 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use clip_core::quota_plugins::{probe_enabled_quota_plugin, quota_cache_mtimes};
 use clip_core::{
     AccountEntry, AccountsVault, QuotaAccountCard, QuotaDashboard, QuotaPluginKind,
-    QuotaWindow, ResetResearchReport, TotpCode, codex_auth_mtime_ms,
+    QuotaWindow, QuotaWindowKind, ResetResearchReport, TotpCode, codex_auth_mtime_ms,
     compute_totp_now, delete_quota_account, install_quota_plugin, load_cached_reset_research,
     load_quota_dashboard, now_epoch_ms, propagate_provider_reset, quota_matrix_state_mtime_ms,
-    research_provider_reset, revert_provider_reset, set_quota_plugin_enabled,
-    uninstall_quota_plugin,
+    research_provider_reset, revert_provider_reset, set_manual_quota_override,
+    set_quota_plugin_enabled, uninstall_quota_plugin,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 #[inline]
 fn hash_str(s: &str) -> u64 { let mut h = std::collections::hash_map::DefaultHasher::new(); s.hash(&mut h); h.finish() }
@@ -90,6 +91,19 @@ enum AccountsRow {
     Footer,
 }
 
+#[derive(Debug, Clone)]
+struct QuotaBarDrag {
+    bar_k: u64,
+    plugin: String,
+    email: String,
+    display_name: String,
+    window: QuotaWindowKind,
+    reset_ms: i64,
+    left_x: f32,
+    width: f32,
+    pct: i32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct QuotaViewState {
     pub dashboard: QuotaDashboard,
@@ -120,6 +134,8 @@ pub(super) struct QuotaViewState {
     last_reset_check_ms: i64,
     totp_cache: RefCell<HashMap<u64, (i64, Option<TotpCode>)>>,
     sync_label_cache: RefCell<HashMap<String, (i64, NaiveDate, String)>>,
+    bar_bounds: Rc<RefCell<HashMap<u64, (f32, f32)>>>,
+    bar_drag: Option<QuotaBarDrag>,
     plugins_closing_until: Option<Instant>,
     limited_closing: HashMap<String, Instant>,
 }
@@ -132,10 +148,12 @@ impl QuotaViewState {
         changed && auth.is_some()
     }
 
+    const HIDDEN_CODEX_REFRESH_MS: i64 = 300_000;
+
     fn resident_codex_due(&mut self, auth: Option<i64>, now: i64, accounts_open: bool) -> bool {
         if self.observe_login(auth) { return true; }
         if auth.is_none() || accounts_open { return false; }
-        self.probes.get("codex").is_none_or(|p| !p.running && (now < p.last_started_ms || now - p.last_started_ms >= 30_000))
+        self.probes.get("codex").is_none_or(|p| !p.running && (now < p.last_started_ms || now - p.last_started_ms >= Self::HIDDEN_CODEX_REFRESH_MS))
     }
 
     /// O(1) cached RFC 6238 TOTP lookup (recomputes HMAC-SHA1 only on period rollover).
@@ -392,9 +410,64 @@ impl ClipboardPopup {
         });
     }
 
+    pub(super) fn update_quota_bar_drag(&mut self, cursor_x: f32, cx: &mut Context<Self>) {
+        let Some(ref mut d) = self.accounts.quota.bar_drag else { return; };
+        let pct = (((cursor_x - d.left_x) / d.width.max(1.0)) * 100.0).clamp(0.0, 100.0).round() as i32;
+        if pct != d.pct {
+            d.pct = pct;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finish_quota_bar_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.accounts.quota.bar_drag.take() else { return false; };
+        let (dir, p, e, win, pct, reset_ms, name) = (
+            AccountsVault::quota_dir(self.engine.data_dir()),
+            d.plugin, d.email, d.window, d.pct, d.reset_ms, d.display_name,
+        );
+        self.spawn_bg(cx, move || set_manual_quota_override(&dir, &p, &e, win, Some(pct as f64), reset_ms),
+            move |view, res, cx| match res {
+                Ok(()) => {
+                    view.reload_quota_dashboard_fast(cx);
+                    let lbl = match win { QuotaWindowKind::H5 => "5h", QuotaWindowKind::W1 => "1w" };
+                    let msg = if win == QuotaWindowKind::W1 && pct <= 5 {
+                        format!("已手动标记 {name} 1w 为 {pct}%（已移入周限）")
+                    } else {
+                        format!("已手动标记 {name} {lbl} 为 {pct}%")
+                    };
+                    view.set_toast(msg, false, cx);
+                }
+                Err(err) => view.set_toast(format!("手动标记失败 · {err}"), true, cx),
+            });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn cancel_quota_bar_drag(&mut self) {
+        self.accounts.quota.bar_drag = None;
+    }
+
+    fn clear_manual_quota_override(&mut self, plugin: &str, email: &str, win: QuotaWindowKind, cx: &mut Context<Self>) {
+        let (dir, p, e) = (AccountsVault::quota_dir(self.engine.data_dir()), plugin.to_owned(), email.to_owned());
+        self.spawn_bg(cx, move || set_manual_quota_override(&dir, &p, &e, win, None, 0),
+            move |view, res, cx| match res {
+                Ok(()) => {
+                    view.reload_quota_dashboard_fast(cx);
+                    view.set_toast("已撤销手动额度标记", false, cx);
+                }
+                Err(err) => view.set_toast(format!("撤销失败 · {err}"), true, cx),
+            });
+    }
+
     fn change_week_limit(&mut self, plugin: &str, email: &str, reset: i64, mark: bool, cx: &mut Context<Self>) {
         let (dir, p, e) = (AccountsVault::quota_dir(self.engine.data_dir()), plugin.to_owned(), email.to_owned());
-        self.spawn_bg(cx, move || clip_core::quota_plugins::set_manual_week_limit(&dir, &p, &e, reset, mark),
+        self.spawn_bg(cx, move || {
+            let res = clip_core::quota_plugins::set_manual_week_limit(&dir, &p, &e, reset, mark);
+            if !mark {
+                let _ = set_manual_quota_override(&dir, &p, &e, QuotaWindowKind::W1, None, 0);
+            }
+            res
+        },
             move |view, res, cx| match res {
                 Ok(()) => {
                     view.reload_quota_dashboard_fast(cx);
@@ -976,7 +1049,23 @@ impl ClipboardPopup {
             AccountsRow::ProviderSync { panel_idx } => {
                 let panel = &q.dashboard.panels[*panel_idx];
                 let busy = q.probes.get(&panel.plugin_id).is_some_and(|s| s.running);
-                pad(ui::txt(q.cached_sync_label(&panel.plugin_id, panel.last_synced_ms, busy), 10., theme.text_muted).into_any_element(), 5.)
+                let sync_txt = ui::txt(q.cached_sync_label(&panel.plugin_id, panel.last_synced_ms, busy), 10., theme.text_muted);
+                let show_mode = panel.kind == QuotaPluginKind::CodexCli
+                    && vault_items.iter().any(|e| entry_belongs_to_provider(e, "Codex") && !e.password.is_empty());
+                if show_mode {
+                    let on = self.accounts.auto_submit;
+                    let (bg, fg) = if on { (theme.accent_soft, theme.accent) } else { (theme.emerald_soft, theme.emerald) };
+                    pad(ui::row_between(6.)
+                        .child(sync_txt)
+                        .child(ui::btn(("q-auto-sub", *panel_idx), 18., 6., bg, theme.card_hover, rgba(0x00000000), fg)
+                            .flex_shrink_0().rounded(px(4.5)).text_size(px(9.5)).font_weight(gpui::FontWeight::MEDIUM)
+                            .tooltip(tooltip("切号模式：自动继续（模拟回车） / 仅填表（手动继续，更低风控）", theme))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_submit(cx)))
+                            .child(if on { "切号: 自动继续" } else { "切号: 仅填表" }))
+                        .into_any_element(), 5.)
+                } else {
+                    pad(sync_txt.into_any_element(), 5.)
+                }
             }
             AccountsRow::ProviderError { panel_idx, empty_state } => {
                 let panel = &q.dashboard.panels[*panel_idx];
@@ -1038,7 +1127,8 @@ impl ClipboardPopup {
                     .rounded_b(px(9.5)).border_b_1().border_l_1().border_r_1().border_color(theme.border)
                     .child(ui::row(4.5).w_full().flex_wrap().children(idxs.iter().map(|&ci| {
                         let acc = &panel.limited_accounts[ci];
-                        if acc.manual_until_ms.is_some() { return manual_week_row(&panel.plugin_id, acc, now_ms, false, None, theme, cx); }
+                        let is_manual = acc.manual_until_ms.is_some() || acc.win_1w.as_ref().is_some_and(|w| w.manual_override);
+                        if is_manual { return manual_week_row(&panel.plugin_id, acc, now_ms, false, None, theme, cx); }
                         let rst = acc.week_unlock_ms().unwrap_or(0);
                         let cd = if rst > now_ms { format_short_countdown(rst - now_ms) } else { "待刷新".into() };
                         ui::row(4.).px(px(6.5)).py(px(2.5)).rounded(px(5.5)).bg(theme.card_bg).border_1().border_color(theme.border)
@@ -1056,7 +1146,8 @@ impl ClipboardPopup {
                 let ck = format!("q-lim:{}:{}", panel.plugin_id, acc.email);
                 let del = render_inline_delete_btn(("q-lim-del", ix), ck.clone(), pdel == Some(ck.as_str()), true,
                     Some(panel.plugin_id.clone()), Some(acc.email.clone()), vid, acc.display_name.clone(), q, rm, theme, cx);
-                let inner = if acc.manual_until_ms.is_some() {
+                let is_manual = acc.manual_until_ms.is_some() || acc.win_1w.as_ref().is_some_and(|w| w.manual_override);
+                let inner = if is_manual {
                     manual_week_row(&panel.plugin_id, acc, now_ms, true, Some(del), theme, cx)
                 } else {
                     let rst = acc.week_unlock_ms().unwrap_or(0);
@@ -1214,7 +1305,7 @@ fn render_vault_only_agent_card(vault_idx: usize, provider_label: &str, entry: &
                 .child(ui::icon_btn(("v-ed", vault_idx), 22., "icons/edit.svg", 11.5, theme.text_muted, theme.pill_active)
                     .rounded(px(5.5)).on_click(cx.listener(move |this, _, w, cx| this.open_account_editor(Some(&entry_edit), w, cx))))
                 .child(del)))
-        .child(render_entry_action_bar(vault_idx.wrapping_add(1_000_000), &format!("{provider_label} · {display}"), entry, q, theme, cx))
+        .child(render_entry_action_bar(vault_idx.wrapping_add(1_000_000), &format!("{provider_label} · {display}"), entry, entry_belongs_to_provider(entry, "Codex"), q, theme, cx))
         .into_any_element()
 }
 
@@ -1230,7 +1321,7 @@ fn render_quota_account_card(
     let (abg, afg) = if card.is_current { (theme.accent_soft, theme.accent) } else { (theme.emerald_soft, theme.emerald) };
     let email_cp = vault_entry.map_or_else(|| card.email.clone(), |e| e.user.clone());
     let bar = match vault_entry {
-        Some(e) => render_entry_action_bar(row_ix, &format!("{provider} · {}", card.display_name), e, q, theme, cx),
+        Some(e) => render_entry_action_bar(row_ix, &format!("{provider} · {}", card.display_name), e, provider.eq_ignore_ascii_case("Codex"), q, theme, cx),
         None => render_unmatched_action_bar(row_ix, provider, card, theme, cx),
     };
     let ck = format!("q:{plugin}:{}", card.email);
@@ -1255,8 +1346,12 @@ fn render_quota_account_card(
                         .rounded(px(5.)).on_click(cx.listener(move |this, _, w, cx| this.open_account_editor(Some(&e), w, cx))))
                 })
                 .child(del)))
-        .when_some(card.win_5h.as_ref(), |el, w5| el.child(render_quota_window_bar(&card.id, "5h", w5, now_ms, rm, theme, if card.win_1w.is_none() { mark.take() } else { None })))
-        .when_some(card.win_1w.as_ref(), |el, w1| el.child(render_quota_window_bar(&card.id, "1w", w1, now_ms, rm, theme, mark.take())))
+        .when_some(card.win_5h.as_ref(), |el, w5| {
+            el.child(render_quota_window_bar(plugin, card, QuotaWindowKind::H5, "5h", w5, now_ms, q, rm, theme, if card.win_1w.is_none() { mark.take() } else { None }, cx))
+        })
+        .when_some(card.win_1w.as_ref(), |el, w1| {
+            el.child(render_quota_window_bar(plugin, card, QuotaWindowKind::W1, "1w", w1, now_ms, q, rm, theme, mark.take(), cx))
+        })
         .child(bar).into_any_element()
 }
 
@@ -1274,83 +1369,173 @@ fn render_unmatched_action_bar(id_ix: usize, provider: &str, card: &QuotaAccount
         .into_any_element()
 }
 
-fn render_entry_action_bar(id_ix: usize, display_label: &str, entry: &AccountEntry, q: &QuotaViewState, theme: Theme, cx: &mut Context<ClipboardPopup>) -> AnyElement {
+fn render_entry_action_bar(id_ix: usize, display_label: &str, entry: &AccountEntry, is_codex: bool, q: &QuotaViewState, theme: Theme, cx: &mut Context<ClipboardPopup>) -> AnyElement {
     let (stage_e, stage_lbl, u_cp, p_cp) = (entry.clone(), display_label.to_string(), entry.user.clone(), entry.password.clone());
+    let can_auto_switch = is_codex && !entry.password.is_empty();
+    let (switch_e, switch_lbl) = (entry.clone(), display_label.to_string());
     let (has_2fa, totp_sec, has_link) = (!entry.second.trim().is_empty(), entry.second.clone(), !entry.extra_link.trim().is_empty());
     let totp_now = if has_2fa { q.cached_totp(&entry.second) } else { None };
     let (link_open, link_cp) = (entry.extra_link.clone(), entry.extra_link.clone());
+    let two_rows = (can_auto_switch && (has_2fa || has_link)) || (has_2fa && has_link);
 
-    ui::row(4.).w_full().pt(px(5.5)).border_t_1().border_color(theme.border)
-        .child(ui::btn(("q-stage", id_ix), 24., 7., theme.accent, theme.accent, rgba(0x00000000), theme.text_on_accent)
-            .flex_shrink_0().gap(px(3.)).font_weight(gpui::FontWeight::SEMIBOLD)
+    let switch_btn = |stretch: bool| {
+        let b = ui::btn(("q-switch", id_ix), 24., 7., theme.accent_soft, theme.pill_active, theme.border_accent, theme.accent)
+            .gap(px(3.)).font_weight(gpui::FontWeight::SEMIBOLD)
+            .tooltip(tooltip("先在 ChatGPT Desktop 退出登录并复制 OpenAI 登录链接，再点此自动填表切号", theme))
+            .on_click(cx.listener(move |this, _, w, cx| this.start_codex_auto_switch(&switch_e, switch_lbl.clone(), w, cx)))
+            .child(ui::ico("icons/sparkles.svg", 10.5, theme.accent)).child("切号");
+        if stretch { b.flex_1().min_w_0() } else { b.flex_shrink_0() }
+    };
+    let stage_btn = |stretch: bool| {
+        let b = ui::btn(("q-stage", id_ix), 24., 7., theme.accent, theme.accent, rgba(0x00000000), theme.text_on_accent)
+            .gap(px(3.)).font_weight(gpui::FontWeight::SEMIBOLD)
             .on_click(cx.listener(move |this, _, w, cx| this.stage_quick_login(&stage_e, stage_lbl.clone(), w, cx)))
-            .child(ui::ico("icons/zap.svg", 10.5, theme.text_on_accent)).child(if has_2fa { "三连" } else { "两连" }))
-        .child(ui::btn(("q-cpu", id_ix), 24., 7., theme.panel_bg, theme.card_hover, theme.border, theme.text_primary)
-            .flex_shrink_0().on_click(cx.listener(move |this, _, _, cx| this.acc_copy_secret(&u_cp, "账号", cx))).child("账号"))
-        .child(ui::btn(("q-cpp", id_ix), 24., 7., theme.accent_soft, theme.pill_active, theme.border_accent, theme.accent)
-            .flex_shrink_0().font_weight(gpui::FontWeight::MEDIUM)
-            .on_click(cx.listener(move |this, _, _, cx| this.acc_copy_secret(&p_cp, "密码", cx))).child("密码"))
-        .when(has_2fa, |r| match totp_now {
-            Some(totp) => {
-                let (fb, urg) = (totp.code.clone(), totp.remaining_secs <= 5);
-                let fg = if urg { theme.amber } else { theme.accent };
-                r.child(ui::row_between(3.5).id(("q-2fa", id_ix))
-                    .flex_1().min_w_0().h(px(24.)).px(px(6.5)).rounded(px(6.)).cursor_pointer()
-                    .bg(theme.panel_bg).border_1().border_color(if urg { theme.amber } else { theme.border }).hover(move |s| s.bg(theme.card_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let fresh = this.accounts.quota.cached_totp(&totp_sec).map_or_else(|| fb.clone(), |t| t.code);
-                        this.acc_copy_secret(&fresh, " 2FA 验证码", cx);
-                    }))
-                    .child(ui::row(4.)
-                        .child(ui::pill("2FA", theme.amber_soft, theme.amber).px(px(3.5)).py(px(0.5)).rounded(px(3.5)).text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD))
-                        .child(ui::txt_w(totp.formatted(), 11.5, gpui::FontWeight::BOLD, fg).font_family("Consolas")))
-                    .child(ui::txt(format!("{}s", totp.remaining_secs), 9.5, if urg { theme.amber } else { theme.text_muted }).font_family("Consolas")))
-            }
-            None => r.child(ui::btn(("q-2fa-raw", id_ix), 24., 7., theme.panel_bg, theme.card_hover, theme.border, theme.text_secondary)
-                .flex_1().on_click(cx.listener(move |this, _, _, cx| this.acc_copy_secret(&totp_sec, " 2FA 信息", cx))).child("2FA")),
-        })
-        .when(has_link, |r| r.child(ui::btn(("q-link", id_ix), 24., 6.5, theme.sky_soft, theme.pill_active, theme.border, theme.sky)
-            .flex_shrink_0().gap(px(2.5)).text_size(px(10.)).font_weight(gpui::FontWeight::MEDIUM)
+            .child(ui::ico("icons/zap.svg", 10.5, theme.text_on_accent)).child(if has_2fa { "三连" } else { "两连" });
+        if stretch { b.flex_1().min_w_0() } else { b.flex_shrink_0() }
+    };
+    let user_btn = ui::btn(("q-cpu", id_ix), 24., 7., theme.panel_bg, theme.card_hover, theme.border, theme.text_primary)
+        .flex_shrink_0().on_click(cx.listener(move |this, _, _, cx| this.acc_copy_secret(&u_cp, "账号", cx))).child("账号");
+    let pass_btn = ui::btn(("q-cpp", id_ix), 24., 7., theme.accent_soft, theme.pill_active, theme.border_accent, theme.accent)
+        .flex_shrink_0().font_weight(gpui::FontWeight::MEDIUM)
+        .on_click(cx.listener(move |this, _, _, cx| this.acc_copy_secret(&p_cp, "密码", cx))).child("密码");
+
+    let totp_el = has_2fa.then(|| match totp_now {
+        Some(totp) => {
+            let (fb, urg) = (totp.code.clone(), totp.remaining_secs <= 5);
+            let fg = if urg { theme.amber } else { theme.accent };
+            ui::row_between(4.).id(("q-2fa", id_ix))
+                .flex_1().min_w_0().overflow_hidden().h(px(24.)).px(px(7.)).rounded(px(6.)).cursor_pointer()
+                .bg(theme.panel_bg).border_1().border_color(if urg { theme.amber } else { theme.border }).hover(move |s| s.bg(theme.card_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let fresh = this.accounts.quota.cached_totp(&totp_sec).map_or_else(|| fb.clone(), |t| t.code);
+                    this.acc_copy_secret(&fresh, " 2FA 验证码", cx);
+                }))
+                .child(ui::row(4.).flex_shrink_0()
+                    .child(ui::pill("2FA", theme.amber_soft, theme.amber).flex_shrink_0().px(px(3.5)).py(px(0.5)).rounded(px(3.5)).text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD))
+                    .child(ui::txt_w(totp.formatted(), 11.5, gpui::FontWeight::BOLD, fg).flex_shrink_0().font_family("Consolas")))
+                .child(ui::txt(format!("{}s", totp.remaining_secs), 9.5, if urg { theme.amber } else { theme.text_muted }).flex_shrink_0().font_family("Consolas"))
+                .into_any_element()
+        }
+        None => ui::btn(("q-2fa-raw", id_ix), 24., 7., theme.panel_bg, theme.card_hover, theme.border, theme.text_secondary)
+            .flex_1().min_w_0().overflow_hidden()
+            .on_click(cx.listener(move |this, _, _, cx| this.acc_copy_secret(&totp_sec, " 2FA 信息", cx))).child("2FA").into_any_element(),
+    });
+    let link_btn = has_link.then(|| {
+        let b = ui::btn(("q-link", id_ix), 24., 7., theme.sky_soft, theme.pill_active, theme.border, theme.sky)
+            .gap(px(2.5)).text_size(px(10.)).font_weight(gpui::FontWeight::MEDIUM)
             .on_click(cx.listener(move |this, _, _, cx| this.open_external_url(&link_open, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.acc_copy_secret(&link_cp, "接码链接", cx)))
-            .child(ui::ico("icons/external-link.svg", 10., theme.sky)).child("接码")))
-        .into_any_element()
+            .child(ui::ico("icons/external-link.svg", 10., theme.sky)).child("接码");
+        if two_rows && !has_2fa { b.flex_1().min_w_0() } else { b.flex_shrink_0() }
+    });
+
+    if two_rows {
+        ui::col_full(4.5).pt(px(5.5)).border_t_1().border_color(theme.border)
+            .child(ui::row(4.).w_full()
+                .when(can_auto_switch, |r| r.child(switch_btn(true)))
+                .child(stage_btn(true))
+                .child(user_btn)
+                .child(pass_btn))
+            .child(ui::row(4.).w_full()
+                .when_some(totp_el, |r, el| r.child(el))
+                .when_some(link_btn, |r, el| r.child(el)))
+            .into_any_element()
+    } else {
+        ui::row(4.).w_full().pt(px(5.5)).border_t_1().border_color(theme.border)
+            .when(can_auto_switch, |r| r.child(switch_btn(false)))
+            .child(stage_btn(false))
+            .child(user_btn)
+            .child(pass_btn)
+            .when_some(totp_el, |r, el| r.child(el))
+            .when_some(link_btn, |r, el| r.child(el))
+            .into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_quota_window_bar(
-    card_id: &str, label: &'static str, win: &QuotaWindow, now_ms: i64,
-    rm: bool, theme: Theme, action: Option<AnyElement>,
+    plugin: &str, card: &QuotaAccountCard, kind: QuotaWindowKind, label: &'static str,
+    win: &QuotaWindow, now_ms: i64, q: &QuotaViewState, rm: bool, theme: Theme,
+    action: Option<AnyElement>, cx: &mut Context<ClipboardPopup>,
 ) -> AnyElement {
-    let pct_round = win.remaining_pct.round().clamp(0.0, 100.0) as i32;
     let bar_k = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        card_id.hash(&mut h);
+        card.id.hash(&mut h);
         label.hash(&mut h);
         h.finish()
     };
-    let fill = (win.remaining_pct.clamp(0.0, 100.0) / 100.0) as f32;
+    let dragging_pct = q.bar_drag.as_ref().filter(|d| d.bar_k == bar_k).map(|d| d.pct);
+    let is_dragging = dragging_pct.is_some();
+    let pct_round = dragging_pct.unwrap_or_else(|| win.remaining_pct.round().clamp(0.0, 100.0) as i32);
+    let fill = (pct_round as f32 / 100.0).clamp(0.0, 1.0);
     let col = if pct_round <= 15 { theme.danger } else if pct_round < 50 { theme.amber } else { theme.emerald };
-    // No explicit start: new rows render at their actual value, and only changes
-    // to a mounted bar request animation frames, at the display refresh rate.
-    let bar = div().h_full().rounded_full().bg(col);
-    let bar = if rm { bar.w(gpui::relative(fill)).into_any_element() } else {
-        bar.with_spring(("quota-fill", bar_k),
+
+    let bar_fill = div().h_full().rounded_full().bg(col);
+    let bar_el = if rm || is_dragging {
+        bar_fill.w(gpui::relative(fill)).into_any_element()
+    } else {
+        bar_fill.with_spring(("quota-fill", bar_k),
             SpringAnimation::new(SpringConfig::new(420., 31., 1.)).to(AnimationPhase(fill)).with_epsilon(0.001),
             |el, p| el.w(gpui::relative(p.0.clamp(0., 1.)))).into_any_element()
     };
-    let rst_txt = if win.inferred_reset {
+    let rst_txt = if win.inferred_reset && !win.manual_override {
         if win.reset_at_ms > 0 { format!("{} 已推算", format_reset_clock(win.reset_at_ms, now_ms)) } else { "已推算".into() }
     } else if win.reset_at_ms > now_ms {
         format!("{} · {}", format_reset_clock(win.reset_at_ms, now_ms), format_short_countdown(win.reset_at_ms - now_ms))
     } else { String::new() };
-    ui::col_full(3.5)
+
+    let bounds_map = Rc::clone(&q.bar_bounds);
+    let bounds_down = Rc::clone(&q.bar_bounds);
+    let (p_down, em_down, name_down) = (plugin.to_owned(), card.email.clone(), card.display_name.clone());
+    let reset_ms = if !win.inferred_reset && win.reset_at_ms > now_ms { win.reset_at_ms } else { 0 };
+    let (p_clr, em_clr) = (plugin.to_owned(), card.email.clone());
+
+    ui::col_full(2.5)
         .child(ui::row_between(6.)
-            .child(ui::row(5.5).child(ui::txt(label, 10.5, theme.text_muted).w(px(20.)).font_family("Consolas"))
-                .child(ui::txt_w(format!("{pct_round}%"), 12.5, gpui::FontWeight::BOLD, col).font_family("Consolas")).children(action))
-            .when(!rst_txt.is_empty(), |r| r.child(ui::txt(rst_txt, 10., if win.inferred_reset { theme.emerald } else { theme.text_muted }).font_family("Consolas"))))
-        .child(div().w_full().h(px(5.)).rounded_full().bg(theme.track_bg).overflow_hidden()
-            .child(bar))
+            .child(ui::row(5.5)
+                .child(ui::txt(label, 10.5, theme.text_muted).w(px(20.)).font_family("Consolas"))
+                .child(ui::txt_w(format!("{pct_round}%"), 12.5, gpui::FontWeight::BOLD, col).font_family("Consolas"))
+                .when(win.manual_override && !is_dragging, |r| {
+                    r.child(ui::btn(("q-man-clr", bar_k), 16., 4.5, theme.amber_soft, theme.card_hover, rgba(0x00000000), theme.amber)
+                        .flex_shrink_0().rounded(px(4.)).text_size(px(9.)).font_weight(gpui::FontWeight::MEDIUM)
+                        .tooltip(tooltip("撤销手动额度标记，恢复实测或推算值", theme))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_manual_quota_override(&p_clr, &em_clr, kind, cx);
+                        }))
+                        .child("手动 ×"))
+                })
+                .children(action))
+            .when(!rst_txt.is_empty(), |r| r.child(ui::txt(rst_txt, 10., if win.inferred_reset && !win.manual_override { theme.emerald } else { theme.text_muted }).font_family("Consolas"))))
+        .child(div().w_full()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first() {
+                    bounds_map.borrow_mut().insert(bar_k, (b.origin.x.as_f32(), b.size.width.as_f32()));
+                }
+            })
+            .child(div().id(("q-bar", bar_k)).w_full().py(px(4.)).cursor(CursorStyle::ResizeLeftRight)
+            .tooltip(tooltip("按住左右拖拽可手动标记剩余额度", theme))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let x = ev.position.x.as_f32();
+                let (left_x, width) = bounds_down.borrow().get(&bar_k).copied()
+                    .filter(|(_, w)| *w > 1.0)
+                    .unwrap_or((x - fill * 280.0, 280.0));
+                let pct = (((x - left_x) / width.max(1.0)) * 100.0).clamp(0.0, 100.0).round() as i32;
+                this.accounts.quota.bar_drag = Some(QuotaBarDrag {
+                    bar_k, plugin: p_down.clone(), email: em_down.clone(), display_name: name_down.clone(),
+                    window: kind, reset_ms, left_x, width, pct,
+                });
+                cx.notify();
+            }))
+            .child(div().relative().w_full().flex().items_center()
+                .child(div().w_full().h(px(if is_dragging { 6.5 } else { 5. })).rounded_full().bg(theme.track_bg).overflow_hidden()
+                    .child(bar_el))
+                .when(is_dragging, |r| {
+                    r.child(div().absolute().size(px(11.)).rounded_full().bg(col)
+                        .border_2().border_color(theme.card_bg)
+                        .left(gpui::relative(fill)).ml(px(-5.5)))
+                }))))
         .into_any_element()
 }
 
@@ -1421,11 +1606,11 @@ mod account_link_tests {
         assert!(q.resident_codex_due(Some(11), 102_000, false));
         assert!(!q.resident_codex_due(Some(11), 103_000, false));
         q.probes.get_mut("codex").unwrap().finish();
-        assert!(!q.resident_codex_due(Some(11), 129_999, false));
-        assert!(q.resident_codex_due(Some(11), 130_000, false));
-        assert!(!q.resident_codex_due(Some(11), 130_000, true));
-        assert!(!q.resident_codex_due(None, 140_000, false));
-        assert!(q.resident_codex_due(Some(12), 141_000, true));
+        assert!(!q.resident_codex_due(Some(11), 399_999, false));
+        assert!(q.resident_codex_due(Some(11), 400_000, false));
+        assert!(!q.resident_codex_due(Some(11), 400_000, true));
+        assert!(!q.resident_codex_due(None, 410_000, false));
+        assert!(q.resident_codex_due(Some(12), 411_000, true));
     }
 
     #[test]
@@ -1444,7 +1629,7 @@ mod account_link_tests {
 
     #[test]
     fn quota_expiries_are_detected_once_including_after_sleep() {
-        let w = |reset_at_ms| QuotaWindow { remaining_pct: 0.0, raw_pct: 0.0, reset_at_ms, inferred_reset: false };
+        let w = |reset_at_ms| QuotaWindow { remaining_pct: 0.0, raw_pct: 0.0, reset_at_ms, inferred_reset: false, manual_override: false };
         let card = QuotaAccountCard {
             id: String::new(), email: String::new(), display_name: String::new(), plan: String::new(),
             is_current: false, is_online: false, status: clip_core::QuotaStatus::WeekLocked,

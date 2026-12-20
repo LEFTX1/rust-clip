@@ -496,6 +496,7 @@ impl ClipboardPopup {
         self.editor = None; self.take_preview(cx); self.preview_saved_rect = None;
         self.selection_frame = None; self.window_drag = None;
         if !self.multi_select || matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) { self.active_tab = ActiveTab::All; }
+        self.cancel_quota_bar_drag();
         self.leave_accounts_session(window, cx);
         self.prune_expired_quick_login();
         self.filter_open = false; self.expanded = None; self.attachment_press = None;
@@ -586,6 +587,7 @@ impl ClipboardPopup {
         self.close_settings_security(window, cx);
         self.settings_open = false; self.more_open = false; self.editor = None; self.expanded = None;
         self.take_preview(cx); self.preview_saved_rect = None; self.selection_frame = None; self.window_drag = None;
+        self.cancel_quota_bar_drag();
         self.leave_accounts_session(window, cx);
         self.attachment_press = None; self.merge_preview_cache = None; self.batch_delete_deadline = None;
         self.search_input.update(cx, |i, cx| i.clear(window, cx));
@@ -1808,9 +1810,17 @@ impl Render for ClipboardPopup {
             }))
             .capture_any_mouse_up(cx.listener(|t, ev: &gpui::MouseUpEvent, w, cx| {
                 t.ctrl_tap_armed = false;
-                if ev.button == MouseButton::Left { t.sweep_tick(w, cx); t.end_sweep(cx); if t.finish_window_drag(cx) { cx.stop_propagation(); } }
+                if ev.button == MouseButton::Left {
+                    t.sweep_tick(w, cx);
+                    t.end_sweep(cx);
+                    if t.finish_quota_bar_drag(cx) || t.finish_window_drag(cx) { cx.stop_propagation(); }
+                }
             }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|t, _, w, cx| { t.sweep_tick(w, cx); t.end_sweep(cx); if t.finish_window_drag(cx) { cx.stop_propagation(); } }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|t, _, w, cx| {
+                t.sweep_tick(w, cx);
+                t.end_sweep(cx);
+                if t.finish_quota_bar_drag(cx) || t.finish_window_drag(cx) { cx.stop_propagation(); }
+            }))
             .on_scroll(cx.listener(|t, _, _, _| t.ctrl_tap_armed = false))
             .on_action(cx.listener(|t, _: &ToggleOnCtrlTap, w, cx| { if std::mem::take(&mut t.ctrl_tap_armed) && t.sweep.is_none() && t.can_toggle_on_ctrl() { t.toggle_multi_select_mode(w, cx); } }))
             .on_action(cx.listener(Self::delete_selected)).on_action(cx.listener(Self::on_toggle_search))
@@ -1845,7 +1855,11 @@ impl Render for ClipboardPopup {
                     && let Some(it) = t.items.get(t.selected_idx).cloned() && Self::is_previewable_image(&it)
                 { t.open_image_preview(it, w, cx); }
             }))
-            .on_mouse_move(cx.listener(|t, ev: &gpui::MouseMoveEvent, _, cx| { t.handle_attachment_move(ev, cx); t.handle_preview_mouse_move(ev, cx); }))
+            .on_mouse_move(cx.listener(|t, ev: &gpui::MouseMoveEvent, _, cx| {
+                t.update_quota_bar_drag(ev.position.x.as_f32(), cx);
+                t.handle_attachment_move(ev, cx);
+                t.handle_preview_mouse_move(ev, cx);
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(|t, _, _, cx| t.end_preview_pan(cx)))
             .relative().size_full().flex().flex_col().font_family("Microsoft YaHei UI")
             .shadow(theme.window_shadows()).text_color(theme.text_primary).overflow_hidden().child(inner);

@@ -253,6 +253,14 @@ fn read_unicode_text(max_bytes: usize) -> Result<Option<String>> {
     Ok(Some(String::from_utf16_lossy(&wide)))
 }
 
+/// Directly read `CF_UNICODETEXT` from the clipboard without skipping self-writes or privacy flags.
+/// Intended only for explicit user-initiated actions (e.g. `切号`); never persisted to history.
+pub fn read_clipboard_plain_text_raw(max_bytes: usize) -> Result<Option<String>> {
+    let _guard = ClipboardGuard::open(false)?;
+    if !fmt_avail(CF_UNICODETEXT) { return Ok(None); }
+    read_unicode_text(max_bytes)
+}
+
 // A malformed or over-limit list is ignored in full. Never replay a partial selection.
 fn decode_drop_list(raw: &[u8]) -> Option<Vec<String>> {
     let header = std::mem::size_of::<DROPFILES>();

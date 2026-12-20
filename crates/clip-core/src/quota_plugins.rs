@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +26,7 @@ pub use reset_research::{
     is_allowed_reset_url, load_cached_reset_research, parse_reset_schedule,
     propagate_provider_reset, research_provider_reset, revert_provider_reset, run_due_reset,
 };
-pub use weekly::set_manual_week_limit;
+pub use weekly::{set_manual_quota_override, set_manual_week_limit};
 
 const WEEKLY_LOCK_PCT: f64 = 5.0;
 const EXHAUSTED_PCT: f64 = 0.5;
@@ -52,7 +52,11 @@ fn quota_matrix_state_path() -> Option<PathBuf> {
 
 /// Detect independent CLI/timer writes without reading account data on every tick.
 pub fn quota_cache_mtimes(dir: &Path) -> [Option<i64>; 3] {
-    [file_mtime_ms(&state_path(dir, "codex")), file_mtime_ms(&state_path(dir, "antigravity")), file_mtime_ms(&dir.join(weekly::FILE))]
+    let pref_mtime = [file_mtime_ms(&dir.join(weekly::FILE)), file_mtime_ms(&dir.join(weekly::OVERRIDES_FILE))]
+        .into_iter()
+        .flatten()
+        .max();
+    [file_mtime_ms(&state_path(dir, "codex")), file_mtime_ms(&state_path(dir, "antigravity")), pref_mtime]
 }
 
 /// Return only the last-modified timestamp (epoch ms) of `%USERPROFILE%\.codex\auth.json`.
@@ -126,12 +130,21 @@ pub enum QuotaStatus {
     Offline,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowKind {
+    H5,
+    W1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub remaining_pct: f64,
     pub raw_pct: f64,
     pub reset_at_ms: i64,
     pub inferred_reset: bool,
+    #[serde(default)]
+    pub manual_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,7 +317,7 @@ pub fn install_quota_plugin(quota_dir: &Path, plugin_id: &str) -> Result<QuotaPl
     match manifest.kind {
         QuotaPluginKind::CodexCli => {
             let mut st = load_codex_state(quota_dir);
-            if merge_codex_external_sources(&mut st) { let _ = save_codex_state(quota_dir, &st); }
+            if merge_codex_external_sources_forced(quota_dir, &mut st, true) { let _ = save_codex_state(quota_dir, &st); }
         }
         QuotaPluginKind::AntigravityCli => {
             let mut st = load_antigravity_state(quota_dir);
@@ -424,6 +437,19 @@ pub fn load_quota_dashboard_at(quota_dir: &Path, now_ms: i64) -> QuotaDashboard 
         }
     }
 
+    match weekly::read_overrides(quota_dir) {
+        Ok(overrides) if !overrides.is_empty() => {
+            for panel in &mut panels {
+                weekly::apply_quota_overrides(panel, &overrides, now_ms);
+                if let Some(plugin) = plugins.iter_mut().find(|p| p.id == panel.plugin_id && p.kind == panel.kind) {
+                    plugin.available_count = panel.available_count;
+                }
+            }
+        }
+        Err(_) => invalid_files += 1,
+        _ => {}
+    }
+
     match weekly::read_marks(quota_dir) {
         Ok(marks) if !marks.is_empty() => {
             for panel in &mut panels {
@@ -497,11 +523,15 @@ pub fn delete_quota_account(quota_dir: &Path, plugin_id: &str, email_or_id: &str
     let key = normalize_account_key(email_or_id);
     if key.is_empty() { return Ok(false); }
     let now_ms = now_epoch_ms();
-    match plugin_id.trim().to_ascii_lowercase().as_str() {
+    let deleted = match plugin_id.trim().to_ascii_lowercase().as_str() {
         "codex" => delete_in_state::<CodexPluginState>(quota_dir, email_or_id, &key, now_ms),
         "antigravity" => delete_in_state::<AgyPluginState>(quota_dir, email_or_id, &key, now_ms),
         _ => Ok(false),
+    }?;
+    if deleted {
+        let _ = weekly::clear_account_overrides(quota_dir, plugin_id, email_or_id);
     }
+    Ok(deleted)
 }
 
 /// Clear a deletion tombstone for an account in `codex` or `antigravity` when re-added/imported.
@@ -521,7 +551,7 @@ fn evaluate_native_panel(quota_dir: &Path, manifest: &QuotaPluginManifest, now_m
     match manifest.kind {
         QuotaPluginKind::CodexCli => {
             let mut st = load_codex_state(quota_dir);
-            if guard.is_ok() && merge_codex_external_sources(&mut st) { let _ = save_codex_state(quota_dir, &st); }
+            if guard.is_ok() && merge_codex_external_sources(quota_dir, &mut st) { let _ = save_codex_state(quota_dir, &st); }
             build_codex_panel(manifest, &st, now_ms)
         }
         QuotaPluginKind::AntigravityCli => {
@@ -544,7 +574,7 @@ fn build_window(raw: f64, reset_ms: i64, now_ms: i64, force_zero: bool, clamp_re
     let clamped = raw.clamp(0.0, 100.0);
     let inferred = !force_zero && reset_ms > 0 && reset_ms <= now_ms;
     let remaining_pct = if force_zero { 0.0 } else if inferred { 100.0 } else { clamped };
-    QuotaWindow { remaining_pct, raw_pct: clamped, reset_at_ms: if clamp_reset { reset_ms.max(0) } else { reset_ms }, inferred_reset: inferred }
+    QuotaWindow { remaining_pct, raw_pct: clamped, reset_at_ms: if clamp_reset { reset_ms.max(0) } else { reset_ms }, inferred_reset: inferred, manual_override: false }
 }
 
 fn is_sort_quota_limited(card: &QuotaAccountCard) -> bool {
@@ -698,15 +728,80 @@ impl NativeState for CodexPluginState {
 fn load_codex_state(quota_dir: &Path) -> CodexPluginState { load_state(quota_dir) }
 fn save_codex_state(quota_dir: &Path, state: &CodexPluginState) -> Result<()> { save_state(quota_dir, state) }
 
-fn merge_codex_external_sources(state: &mut CodexPluginState) -> bool {
-    let mut candidates = Vec::new();
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        collect_named_files(&PathBuf::from(profile).join("Documents").join("Codex"), "codex-monitor-state.json", 3, &mut candidates);
+const CODEX_EXT_RESCAN_TTL_MS: i64 = 30 * 60_000;
+
+#[derive(Default)]
+struct CodexExtScanCache {
+    root: Option<PathBuf>,
+    last_full_scan_ms: Option<i64>,
+    discovered: Vec<PathBuf>,
+    applied_mtimes: HashMap<PathBuf, Vec<(PathBuf, Option<i64>)>>,
+}
+
+impl CodexExtScanCache {
+    fn candidates_for(&mut self, root: &Path, now_ms: i64, force_rescan: bool) -> (Vec<PathBuf>, bool) {
+        let root_changed = self.root.as_deref() != Some(root);
+        let expired = self.last_full_scan_ms.is_none_or(|t| now_ms < t || now_ms.saturating_sub(t) >= CODEX_EXT_RESCAN_TTL_MS);
+        let rescanned = force_rescan || root_changed || expired;
+        if rescanned {
+            let mut found = Vec::new();
+            collect_named_files(root, "codex-monitor-state.json", 3, &mut found);
+            self.root = Some(root.to_path_buf());
+            self.last_full_scan_ms = Some(now_ms);
+            self.discovered = found;
+        }
+        (self.discovered.clone(), rescanned)
     }
-    candidates.sort_by_key(|p| std::cmp::Reverse(file_mtime_ms(p).unwrap_or(0)));
+
+    fn needs_merge(&self, quota_dir: &Path, sig: &[(PathBuf, Option<i64>)], force: bool, state_empty: bool) -> bool {
+        force || state_empty || self.applied_mtimes.get(quota_dir).map(Vec::as_slice) != Some(sig)
+    }
+
+    fn record_merged(&mut self, quota_dir: &Path, sig: Vec<(PathBuf, Option<i64>)>) {
+        if self.applied_mtimes.len() > 32 && !self.applied_mtimes.contains_key(quota_dir) {
+            self.applied_mtimes.clear();
+        }
+        self.applied_mtimes.insert(quota_dir.to_path_buf(), sig);
+    }
+}
+
+fn codex_ext_scan_cache() -> &'static Mutex<CodexExtScanCache> {
+    static CACHE: OnceLock<Mutex<CodexExtScanCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CodexExtScanCache::default()))
+}
+
+fn merge_codex_external_sources(quota_dir: &Path, state: &mut CodexPluginState) -> bool {
+    merge_codex_external_sources_forced(quota_dir, state, false)
+}
+
+fn merge_codex_external_sources_forced(quota_dir: &Path, state: &mut CodexPluginState, force: bool) -> bool {
+    let Ok(profile) = std::env::var("USERPROFILE") else { return false };
+    let root = PathBuf::from(profile).join("Documents").join("Codex");
+    let mut cache = codex_ext_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    merge_codex_external_sources_with_cache(&root, quota_dir, state, &mut cache, now_epoch_ms(), force)
+}
+
+fn merge_codex_external_sources_with_cache(
+    root: &Path,
+    quota_dir: &Path,
+    state: &mut CodexPluginState,
+    cache: &mut CodexExtScanCache,
+    now_ms: i64,
+    force: bool,
+) -> bool {
+    let (mut candidates, _) = cache.candidates_for(root, now_ms, force);
+    let mut mtimes: Vec<(PathBuf, Option<i64>)> = candidates.drain(..).map(|p| {
+        let mt = file_mtime_ms(&p);
+        (p, mt)
+    }).filter(|(_, mt)| mt.is_some()).collect();
+    mtimes.sort_by_key(|(_, mt)| std::cmp::Reverse(mt.unwrap_or(0)));
+    mtimes.truncate(2);
+    if !cache.needs_merge(quota_dir, &mtimes, force, state.accounts.is_empty()) {
+        return false;
+    }
     let mut changed = false;
-    for path in candidates.into_iter().take(2) {
-        let Some(arr) = fs::read_to_string(&path).ok()
+    for (path, _) in &mtimes {
+        let Some(arr) = fs::read_to_string(path).ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| v.get("accounts").and_then(|a| a.as_array()).cloned())
         else { continue };
@@ -744,15 +839,21 @@ fn merge_codex_external_sources(state: &mut CodexPluginState) -> bool {
         state.accounts.sort_by(|a, b| b.at.cmp(&a.at));
         if state.last_checked_ms == 0 { state.last_checked_ms = state.accounts.iter().map(|a| a.at).max().unwrap_or(0); }
     }
+    cache.record_merged(quota_dir, mtimes);
     changed
 }
 
 fn collect_named_files(dir: &Path, filename: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
-    for p in rd.flatten().map(|e| e.path()) {
-        if p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(filename)) {
-            out.push(p);
-        } else if max_depth > 0 && p.is_dir() {
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() { continue; }
+        let p = entry.path();
+        if ft.is_file() {
+            if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(filename)) {
+                out.push(p);
+            }
+        } else if max_depth > 0 && ft.is_dir() {
             collect_named_files(&p, filename, max_depth - 1, out);
         }
     }
@@ -924,7 +1025,7 @@ fn refresh_codex_plugin(quota_dir: &Path) {
     if auth_at_start != auth_mtime_ms { return; } // Auth changed mid-probe; watcher queues a fresh read.
     let mut state = load_codex_state(quota_dir);
     if state.last_checked_ms > now_ms { return; }
-    let _ = merge_codex_external_sources(&mut state);
+    let _ = merge_codex_external_sources(quota_dir, &mut state);
     apply_codex_probe_result(&mut state, res, now_ms, auth_mtime_ms);
     let _ = save_codex_state(quota_dir, &state);
 }
@@ -1274,7 +1375,7 @@ fn parse_static_quota_file(stem: &str, path: &Path, now_ms: i64) -> Option<(Quot
         }
         if [w5, w1].into_iter().flatten().any(|v| !(0.0..=100.0).contains(&v)) { return None; }
         let rst_ms = parse_rfc3339_to_epoch_ms(&r.reset).unwrap_or(0);
-        let mk_win = |p, r_ms| QuotaWindow { remaining_pct: p, raw_pct: p, reset_at_ms: r_ms, inferred_reset: false };
+        let mk_win = |p, r_ms| QuotaWindow { remaining_pct: p, raw_pct: p, reset_at_ms: r_ms, inferred_reset: false, manual_override: false };
         let win_5h = w5.map(|p| mk_win(p, rst_ms));
         let win_1w = w1.map(|p| mk_win(p, if win_5h.is_none() { rst_ms } else { 0 }));
         let primary = w5.or(w1).unwrap_or(0.0);
@@ -1642,5 +1743,78 @@ mod tests {
         assert!(!restored.deleted_accounts.contains_key("bye@example.test"));
         apply_antigravity_probe_result(&mut restored, Ok(live_retry), t0 + 6_000);
         assert_eq!(restored.accounts.len(), 2);
+    }
+
+    #[test]
+    fn collect_named_files_respects_max_depth_and_skips_symlinks() {
+        let tmp = tempdir().unwrap();
+        let d0 = tmp.path();
+        let d3 = d0.join("d1").join("d2").join("d3");
+        let d4 = d3.join("d4");
+        fs::create_dir_all(&d4).unwrap();
+        let ok_file = d3.join("codex-monitor-state.json");
+        let too_deep = d4.join("codex-monitor-state.json");
+        fs::write(&ok_file, "{}").unwrap();
+        fs::write(&too_deep, "{}").unwrap();
+
+        #[cfg(windows)]
+        {
+            let target = tempdir().unwrap();
+            let linked_file = target.path().join("codex-monitor-state.json");
+            fs::write(&linked_file, "{}").unwrap();
+            let link_dir = d0.join("junction");
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link_dir.to_string_lossy(), &target.path().to_string_lossy()])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            assert!(status.is_ok_and(|s| s.success()));
+            let mut found = Vec::new();
+            collect_named_files(d0, "codex-monitor-state.json", 3, &mut found);
+            assert_eq!(found, vec![ok_file]);
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            let mut found = Vec::new();
+            collect_named_files(d0, "codex-monitor-state.json", 3, &mut found);
+            assert_eq!(found, vec![ok_file]);
+        }
+    }
+
+    #[test]
+    fn codex_ext_scan_cache_avoids_rescan_and_skips_unchanged_mtime() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("codex");
+        let qdir = tmp.path().join("quota");
+        let sub = root.join("2026-12-12").join("chat").join("work");
+        fs::create_dir_all(&sub).unwrap();
+        let state_file = sub.join("codex-monitor-state.json");
+        let write_state = |email: &str, at: i64| {
+            let body = serde_json::json!({"accounts": [{"id": email, "alias": email, "plan": "Plus", "at": at, "h": 50.0, "w": 80.0}]});
+            fs::write(&state_file, body.to_string()).unwrap();
+        };
+        write_state("first@example.test", T0);
+
+        let mut cache = CodexExtScanCache::default();
+        let mut st = CodexPluginState::default();
+        assert!(merge_codex_external_sources_with_cache(&root, &qdir, &mut st, &mut cache, T0, false));
+        assert_eq!(st.accounts.len(), 1);
+
+        // Within TTL, adding a brand-new sibling file must NOT trigger a full directory rescan.
+        let sub2 = root.join("2026-12-13").join("chat").join("work");
+        fs::create_dir_all(&sub2).unwrap();
+        let sibling = sub2.join("codex-monitor-state.json");
+        let body2 = serde_json::json!({"accounts": [{"id": "second@example.test", "alias": "second@example.test", "plan": "Plus", "at": T0 + 1000, "h": 90.0, "w": 90.0}]});
+        fs::write(&sibling, body2.to_string()).unwrap();
+        assert!(!merge_codex_external_sources_with_cache(&root, &qdir, &mut st, &mut cache, T0 + 60_000, false));
+        assert_eq!(st.accounts.len(), 1);
+
+        // After TTL expires, rescan discovers the new sibling and merges it.
+        assert!(merge_codex_external_sources_with_cache(&root, &qdir, &mut st, &mut cache, T0 + CODEX_EXT_RESCAN_TTL_MS, false));
+        assert_eq!(st.accounts.len(), 2);
+
+        // Force=true always rescans and merges into an empty state.
+        let mut empty = CodexPluginState::default();
+        assert!(merge_codex_external_sources_with_cache(&root, &qdir, &mut empty, &mut cache, T0 + CODEX_EXT_RESCAN_TTL_MS + 1, true));
+        assert_eq!(empty.accounts.len(), 2);
     }
 }

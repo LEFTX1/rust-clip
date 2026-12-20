@@ -80,6 +80,13 @@ pub(super) struct AccountsState {
     pub active: bool, pub vault: Option<AccountsVault>, pub needs_unlock: bool, pub busy: bool,
     pub page: AccountsPage, pub revealed: Option<(String, Instant)>, pub quota: QuotaViewState,
     pub quick_login: Option<QuickLoginBundle>, pub list_state: gpui::ListState,
+    pub auto_submit: bool,
+    auto_login: Option<clip_core::AutoLoginHandle>,
+    auto_login_status: Option<clip_core::AutoLoginStatus>,
+    auto_login_done_at: Option<Instant>,
+    auto_login_notified_done: bool,
+    auto_login_epoch: u64,
+    auto_login_task: Option<gpui::Task<()>>,
     vault_epoch: u64, quick_login_epoch: u64,
     quick_login_task: Option<gpui::Task<()>>, email_otp_task: Option<gpui::Task<()>>, otp_pulse_task: Option<gpui::Task<()>>,
     totp_epoch: u64, totp_task: Option<gpui::Task<()>>,
@@ -100,6 +107,9 @@ impl AccountsState {
             active: false, vault: None, needs_unlock: false, busy: false, page: AccountsPage::List,
             revealed: None, quota: QuotaViewState::default(), quick_login: None,
             list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
+            auto_submit: true,
+            auto_login: None, auto_login_status: None, auto_login_done_at: None,
+            auto_login_notified_done: false, auto_login_epoch: 0, auto_login_task: None,
             vault_epoch: 0, quick_login_epoch: 0, quick_login_task: None, email_otp_task: None,
             otp_pulse_task: None, totp_epoch: 0, totp_task: None,
             site_input: mk("acc-site", "Agent 平台", "例如 Codex / Antigravity / Claude", false, cx),
@@ -241,6 +251,7 @@ impl ClipboardPopup {
         self.accounts.totp_epoch = self.accounts.totp_epoch.wrapping_add(1);
         self.accounts.totp_task = None;
         self.accounts.revealed = None;
+        self.cancel_quota_bar_drag();
         self.accounts.page = AccountsPage::List;
         self.accounts.clear_sensitive_inputs(window, cx);
         // The clipboard monitor follows tab visibility, independently of the DPAPI cache.
@@ -255,6 +266,7 @@ impl ClipboardPopup {
         self.accounts.quota.invalidate_rows();
         self.accounts.list_state.reset(0);
         self.accounts.needs_unlock = false; self.accounts.busy = false;
+        self.cancel_quota_bar_drag();
         self.accounts.revealed = None; self.accounts.page = AccountsPage::List;
         self.accounts.clear_sensitive_inputs(window, cx);
         if self.accounts.active { end_accounts(); self.accounts.active = false; }
@@ -492,8 +504,178 @@ impl ClipboardPopup {
         }
     }
 
+    /// Starts anti-bot-safe Win32 auto-login for a Codex account using the OpenAI OAuth URL in clipboard.
+    pub(super) fn start_codex_auto_switch(&mut self, entry: &AccountEntry, display_label: String, window: &mut Window, cx: &mut Context<Self>) {
+        if entry.password.is_empty() {
+            return self.set_toast("该账号未保存密码，无法自动切号", true, cx);
+        }
+        let oauth_url = clip_win32::clipboard::read_clipboard_plain_text_raw(256 * 1024)
+            .ok().flatten()
+            .map(|s| s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>')).trim().to_string())
+            .unwrap_or_default();
+        if !clip_core::is_allowed_openai_oauth_url(&oauth_url) {
+            return self.set_toast("请先在 ChatGPT Desktop 退出登录并复制 OpenAI 登录链接，再点「切号」", true, cx);
+        }
+        if let Some(prev) = self.accounts.auto_login.take() {
+            prev.cancel();
+        }
+        let req = clip_core::AutoLoginRequest {
+            oauth_url,
+            account_label: display_label,
+            email: entry.user.clone(),
+            password: entry.password.clone(),
+            totp_secret: entry.second.clone(),
+            email_otp_link: entry.extra_link.clone(),
+            auto_submit: self.accounts.auto_submit,
+        };
+        let handle = match clip_core::start_auto_login(req) {
+            Ok(h) => h,
+            Err(e) => return self.set_toast(format!("无法启动自动切号：{e}"), true, cx),
+        };
+        let init_status = handle.status();
+        self.reset_quick_login_tasks();
+        self.accounts.auto_login = Some(handle);
+        self.accounts.auto_login_status = Some(init_status);
+        self.accounts.auto_login_done_at = None;
+        self.accounts.auto_login_notified_done = false;
+        self.accounts.auto_login_epoch = self.accounts.auto_login_epoch.wrapping_add(1);
+        self.accounts.auto_login_task = None;
+
+        self.leave_accounts_session(window, cx);
+        self.active_tab = ActiveTab::All;
+        self.view_gen = self.view_gen.wrapping_add(1);
+        self.refresh_list_with_cx(cx);
+        self.ensure_auto_login_ticker(cx);
+        self.set_toast("已打开无痕窗口，正在自动填表切号…", false, cx);
+    }
+
+    pub(super) fn toggle_auto_submit(&mut self, cx: &mut Context<Self>) {
+        let next = !self.accounts.auto_submit;
+        self.accounts.auto_submit = next;
+        if let Some(ref handle) = self.accounts.auto_login {
+            handle.set_auto_submit(next);
+        }
+        if let Some(ref mut st) = self.accounts.auto_login_status {
+            st.auto_submit = next;
+        }
+        cx.notify();
+    }
+
+    fn stop_auto_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.accounts.auto_login.take() {
+            handle.cancel();
+        }
+        self.accounts.auto_login_status = None;
+        self.accounts.auto_login_done_at = None;
+        self.accounts.auto_login_notified_done = false;
+        self.accounts.auto_login_epoch = self.accounts.auto_login_epoch.wrapping_add(1);
+        self.accounts.auto_login_task = None;
+        cx.notify();
+    }
+
+    fn ensure_auto_login_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.accounts.auto_login_task.is_some() || self.accounts.auto_login.is_none() {
+            return;
+        }
+        let (epoch, exec) = (self.accounts.auto_login_epoch, cx.background_executor().clone());
+        self.accounts.auto_login_task = Some(cx.spawn(async move |this, cx| loop {
+            exec.timer(Duration::from_millis(250)).await;
+            let keep = this.update(cx, |v, cx| {
+                if v.accounts.auto_login_epoch != epoch {
+                    v.accounts.auto_login_task = None;
+                    return false;
+                }
+                let Some(ref handle) = v.accounts.auto_login else {
+                    v.accounts.auto_login_task = None;
+                    return false;
+                };
+                let status = handle.status();
+                let changed = v.accounts.auto_login_status.as_ref() != Some(&status);
+                let is_done = status.stage == clip_core::AutoLoginStage::Done;
+                let terminal = matches!(
+                    status.stage,
+                    clip_core::AutoLoginStage::Done
+                        | clip_core::AutoLoginStage::Cancelled
+                        | clip_core::AutoLoginStage::Failed
+                );
+                v.accounts.auto_login_status = Some(status);
+
+                if is_done && !v.accounts.auto_login_notified_done {
+                    v.accounts.auto_login_notified_done = true;
+                    v.accounts.auto_login_done_at = Some(Instant::now());
+                    v.set_toast("登录完成，已唤起 ChatGPT Desktop", false, cx);
+                } else if is_done && v.accounts.auto_login_done_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(6)) {
+                    v.accounts.auto_login = None;
+                    v.accounts.auto_login_status = None;
+                    v.accounts.auto_login_done_at = None;
+                    v.accounts.auto_login_task = None;
+                    if v.visible { cx.notify(); }
+                    return false;
+                } else if terminal && !is_done {
+                    v.accounts.auto_login_task = None;
+                    if v.visible { cx.notify(); }
+                    return false;
+                } else if (changed || v.accounts.auto_login_status.as_ref().is_some_and(|s| s.active))
+                    && v.visible && v.active_tab == ActiveTab::All
+                {
+                    cx.notify();
+                }
+                true
+            }).unwrap_or(false);
+            if !keep { break; }
+        }));
+    }
+
+    fn render_auto_login_card(&self, status: &clip_core::AutoLoginStatus, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        use clip_core::AutoLoginStage as S;
+        let (border, fg, soft_bg) = match status.stage {
+            S::PausedHumanCheck | S::PausedConsent => (theme.amber, theme.amber, theme.amber_soft),
+            S::Done => (theme.emerald, theme.emerald, theme.emerald_soft),
+            S::Failed => (theme.danger, theme.danger, theme.danger_soft),
+            S::Cancelled => (theme.border_strong, theme.text_muted, theme.card_bg),
+            _ => (theme.border_accent, theme.accent, theme.accent_soft),
+        };
+        let pulse = if status.active && !cx.reduce_motion() {
+            let p = self.accounts.quota.pulse_opacity(clip_core::now_epoch_ms(), false);
+            0.45 + 0.55 * ((p - 0.44) / 0.56).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let title = format!("自动切号 · {}", status.account_label);
+        let btn_lbl = if status.active { "停止" } else { "关闭" };
+        ui::card(theme.panel_bg, border, 8.5, 10.).flex().flex_col().gap(px(5.))
+            .child(ui::row_between(5.)
+                .child(ui::row(5.).flex_1().min_w_0()
+                    .child(div().size(px(6.5)).flex_shrink_0().rounded_full().bg(fg).opacity(pulse))
+                    .child(ui::txt_w(title, 11., gpui::FontWeight::SEMIBOLD, theme.text_primary).flex_1().min_w_0().whitespace_nowrap().overflow_hidden())
+                    .when(!status.browser.is_empty(), |r| r.child(ui::pill(status.browser.clone(), theme.card_bg, theme.text_secondary).flex_shrink_0().text_size(px(9.))))
+                    .when(status.total_steps > 0, |r| r.child(ui::pill(format!("{}/{}", status.step, status.total_steps), soft_bg, fg).flex_shrink_0().font_family("Consolas").text_size(px(9.)))))
+                .child(ui::row(4.).flex_shrink_0()
+                    .when(status.active, |r| {
+                        let on = self.accounts.auto_submit;
+                        let (bg, fg) = if on { (theme.accent_soft, theme.accent) } else { (theme.emerald_soft, theme.emerald) };
+                        r.child(ui::btn("al-auto-sub", 19., 6., bg, theme.card_hover, rgba(0x00000000), fg)
+                            .rounded(px(5.)).text_size(px(9.5)).font_weight(gpui::FontWeight::MEDIUM)
+                            .tooltip(tooltip("切换自动按回车继续 / 仅填表由你手动点继续（更低风控）", theme))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_submit(cx)))
+                            .child(if on { "自动继续" } else { "仅填表" }))
+                    })
+                    .child(ui::btn("al-stop", 19., 7., theme.card_bg, theme.card_hover, theme.border, if status.active { theme.danger } else { theme.text_muted })
+                        .rounded(px(5.)).text_size(px(9.5))
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_auto_login(cx)))
+                        .child(btn_lbl))))
+            .child(ui::txt(status.message.clone(), 10.5, fg).line_height(px(14.5)))
+            .when_some(status.error.as_ref().filter(|e| !e.is_empty() && e.as_str() != status.message.as_str()), |c, err| {
+                c.child(ui::txt(err.clone(), 9.5, theme.danger))
+            })
+            .into_any_element()
+    }
+
     pub(super) fn render_quick_login_banner(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ql = self.accounts.quick_login.as_ref().filter(|q| !q.is_expired())?;
+        let auto_card = self.accounts.auto_login_status.as_ref().map(|s| self.render_auto_login_card(s, theme, cx));
+        let Some(ql) = self.accounts.quick_login.as_ref().filter(|q| !q.is_expired()) else {
+            return auto_card;
+        };
         let (rem, has_totp, next, done, has_link) = (ql.remaining_secs(), ql.has_totp(), ql.next_step(), ql.all_pasted(), !ql.extra_link.is_empty());
         let totp_now = if has_totp { self.accounts.quota.cached_totp(&ql.totp_secret) } else { None };
         let (link_open, link_cp, now_ms) = (ql.extra_link.clone(), ql.extra_link.clone(), clip_core::now_epoch_ms());
@@ -520,7 +702,7 @@ impl ClipboardPopup {
         let user_val = ui::txt(ql.user.clone(), 11., theme.text_primary).flex_1().min_w_0().whitespace_nowrap().overflow_hidden().into_any_element();
         let pass_val = ui::txt("•".repeat(ql.password.chars().count().clamp(6, 12)), 11., theme.text_secondary).flex_1().min_w_0().font_family("Consolas").into_any_element();
 
-        Some(ui::card(theme.panel_bg, if done { theme.emerald } else { theme.border_accent }, 8.5, 10.).flex().flex_col().gap(px(5.))
+        let ql_card = ui::card(theme.panel_bg, if done { theme.emerald } else { theme.border_accent }, 8.5, 10.).flex().flex_col().gap(px(5.))
             .child(ui::row_between(5.)
                 .child(ui::row(5.).flex_1().min_w_0()
                     .child(ui::ico("icons/zap.svg", 12., if done { theme.emerald } else { theme.accent }))
@@ -579,7 +761,11 @@ impl ClipboardPopup {
                         .tooltip(tooltip("立即刷新邮箱验证码", theme))
                         .on_click(cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.trigger_manual_email_otp_poll(cx); }))))
             })
-            .into_any_element())
+            .into_any_element();
+        Some(match auto_card {
+            Some(ac) => ui::col_full(6.).child(ac).child(ql_card).into_any_element(),
+            None => ql_card,
+        })
     }
 
     pub(super) fn acc_copy_secret(&mut self, text: &str, label: &str, cx: &mut Context<Self>) {

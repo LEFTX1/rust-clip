@@ -3,8 +3,35 @@
 use super::*;
 
 pub(super) const FILE: &str = "weekly-limits.json";
+pub(super) const OVERRIDES_FILE: &str = "manual-quota.json";
+const FIVE_HOURS: i64 = 5 * 3_600_000;
 const SEVEN_DAYS: i64 = 7 * 86_400_000;
 pub(super) type Marks = HashMap<String, i64>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ManualWindowMark {
+    pub(super) pct: f64,
+    pub(super) marked_at_ms: i64,
+    pub(super) expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct ManualAccountQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) h5: Option<ManualWindowMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) w1: Option<ManualWindowMark>,
+}
+
+impl ManualAccountQuota {
+    fn is_empty(&self) -> bool { self.h5.is_none() && self.w1.is_none() }
+    fn prune(&mut self, now: i64) {
+        if self.h5.as_ref().is_some_and(|m| m.expires_at_ms <= now) { self.h5 = None; }
+        if self.w1.as_ref().is_some_and(|m| m.expires_at_ms <= now) { self.w1 = None; }
+    }
+}
+
+pub(super) type Overrides = HashMap<String, ManualAccountQuota>;
 
 impl QuotaAccountCard {
     pub fn week_unlock_ms(&self) -> Option<i64> {
@@ -69,6 +96,160 @@ pub(super) fn save_marks(dir: &Path, marks: &Marks) -> Result<()> {
     tmp.as_file().sync_all()?;
     tmp.persist(dir.join(FILE)).map_err(|e| CoreError::Io(e.error))?;
     Ok(())
+}
+
+pub(super) fn read_overrides(dir: &Path) -> Result<Overrides> {
+    let path = dir.join(OVERRIDES_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Overrides::new()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.len() > MAX_PLUGIN_FILE_BYTES {
+        return Err(CoreError::Other("手动额度标记文件异常".into()));
+    }
+    serde_json::from_slice(&fs::read(path)?).map_err(|_| CoreError::Other("无法读取手动额度标记".into()))
+}
+
+fn save_overrides(dir: &Path, overrides: &Overrides) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, overrides).map_err(|_| CoreError::Other("无法保存手动额度标记".into()))?;
+    if tmp.as_file().metadata()?.len() > MAX_PLUGIN_FILE_BYTES {
+        return Err(CoreError::Other("手动额度标记过多".into()));
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(OVERRIDES_FILE)).map_err(|e| CoreError::Io(e.error))?;
+    Ok(())
+}
+
+pub fn set_manual_quota_override(
+    dir: &Path,
+    plugin: &str,
+    email: &str,
+    window: QuotaWindowKind,
+    pct: Option<f64>,
+    reset_ms: i64,
+) -> Result<()> {
+    let _guard = lock_quota_state(dir)?;
+    write_override(dir, plugin, email, window, pct, reset_ms, now_epoch_ms())
+}
+
+pub(super) fn write_override(
+    dir: &Path,
+    plugin: &str,
+    email: &str,
+    window: QuotaWindowKind,
+    pct: Option<f64>,
+    reset_ms: i64,
+    now: i64,
+) -> Result<()> {
+    if plugin.trim().is_empty() || email.trim().is_empty() {
+        return Err(CoreError::Other("缺少账号标识".into()));
+    }
+    let mut overrides = read_overrides(dir)?;
+    overrides.retain(|_, q| { q.prune(now); !q.is_empty() });
+    let id = key(plugin, email);
+    match pct {
+        Some(v) => {
+            let clamped = v.clamp(0.0, 100.0).round();
+            let fallback = match window {
+                QuotaWindowKind::H5 => FIVE_HOURS,
+                QuotaWindowKind::W1 => SEVEN_DAYS,
+            };
+            let expires_at_ms = if reset_ms > now { reset_ms } else { now.saturating_add(fallback) };
+            let mark = ManualWindowMark { pct: clamped, marked_at_ms: now, expires_at_ms };
+            let entry = overrides.entry(id).or_default();
+            match window {
+                QuotaWindowKind::H5 => entry.h5 = Some(mark),
+                QuotaWindowKind::W1 => entry.w1 = Some(mark),
+            }
+        }
+        None => {
+            if let Some(entry) = overrides.get_mut(&id) {
+                match window {
+                    QuotaWindowKind::H5 => entry.h5 = None,
+                    QuotaWindowKind::W1 => entry.w1 = None,
+                }
+                if entry.is_empty() { overrides.remove(&id); }
+            }
+        }
+    }
+    save_overrides(dir, &overrides)
+}
+
+pub(super) fn clear_account_overrides(dir: &Path, plugin: &str, email_or_id: &str) -> Result<()> {
+    let mut overrides = read_overrides(dir)?;
+    if overrides.remove(&key(plugin, email_or_id)).is_some() {
+        save_overrides(dir, &overrides)?;
+    }
+    Ok(())
+}
+
+fn apply_window_override(slot: &mut Option<QuotaWindow>, mark: &ManualWindowMark) {
+    match slot {
+        Some(win) => {
+            win.remaining_pct = mark.pct;
+            win.manual_override = true;
+            win.inferred_reset = false;
+        }
+        None => {
+            *slot = Some(QuotaWindow {
+                remaining_pct: mark.pct,
+                raw_pct: mark.pct,
+                reset_at_ms: mark.expires_at_ms,
+                inferred_reset: false,
+                manual_override: true,
+            });
+        }
+    }
+}
+
+pub(super) fn apply_quota_overrides(panel: &mut QuotaProviderPanel, overrides: &Overrides, now: i64) {
+    let limited = std::mem::take(&mut panel.limited_accounts);
+    let mut active = Vec::with_capacity(panel.active_accounts.len());
+    let mut affected = false;
+    for mut c in panel.active_accounts.drain(..).chain(limited) {
+        let mut card_changed = false;
+        if let Some(ov) = overrides.get(&key(&panel.plugin_id, &c.email)) {
+            if let Some(m) = ov.h5.as_ref().filter(|m| m.expires_at_ms > now && c.updated_at_ms <= m.marked_at_ms) {
+                apply_window_override(&mut c.win_5h, m);
+                card_changed = true;
+            }
+            if let Some(m) = ov.w1.as_ref().filter(|m| m.expires_at_ms > now && c.updated_at_ms <= m.marked_at_ms) {
+                apply_window_override(&mut c.win_1w, m);
+                card_changed = true;
+            }
+        }
+        if card_changed {
+            affected = true;
+            let h5 = c.win_5h.as_ref().map(|w| w.remaining_pct);
+            let w1 = c.win_1w.as_ref().map(|w| w.remaining_pct);
+            c.status = if w1.is_some_and(|w| w <= WEEKLY_LOCK_PCT) {
+                QuotaStatus::WeekLocked
+            } else if h5.is_some_and(|h| h <= EXHAUSTED_PCT) {
+                QuotaStatus::Exhausted5h
+            } else if [h5, w1].into_iter().flatten().min_by(f64::total_cmp).is_some_and(|m| m < 20.0) {
+                QuotaStatus::Low
+            } else {
+                QuotaStatus::Ready
+            };
+        }
+        let manual_week_locked = c.status == QuotaStatus::WeekLocked && c.win_1w.as_ref().is_some_and(|w| w.manual_override);
+        if manual_week_locked || (c.status == QuotaStatus::WeekLocked && !c.is_current) {
+            panel.limited_accounts.push(c);
+        } else {
+            active.push(c);
+        }
+    }
+    panel.active_accounts = active;
+    if affected {
+        sort_active_quota_cards(&mut panel.active_accounts, now);
+        sort_limited_quota_cards(&mut panel.limited_accounts);
+        panel.earliest_unlock_ms = panel.limited_accounts.iter().filter_map(QuotaAccountCard::week_unlock_ms).filter(|&t| t > now).min();
+        panel.available_count = panel.active_accounts.iter().filter(|c| matches!(c.status, QuotaStatus::Ready | QuotaStatus::Low)).count();
+        panel.recommended = recommend(&panel.active_accounts, &panel.kind);
+    }
 }
 
 pub(super) fn apply(panel: &mut QuotaProviderPanel, marks: &Marks, now: i64) {
@@ -199,5 +380,98 @@ mod tests {
         write_mark(dir.path(), &m.id, "user@example.test", 0, false, NOW).unwrap();
         let p = load(&st);
         assert!(p.limited_accounts[0].manual_until_ms.is_none() && p.available_count == 0 && p.recommended.is_none());
+    }
+
+    #[test]
+    fn manual_h5_override_marks_low_sorts_limited_and_hides_email_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = builtin_plugin_manifests().remove(0);
+        let state = CodexPluginState {
+            accounts: vec![
+                CodexStoredAccount { id: "a".into(), alias: "first@example.test".into(), at: NOW - 1000, h: Some(85.), w: Some(90.), hr: Some(NOW + 5000), wr: Some(NOW + 9000), ..Default::default() },
+                CodexStoredAccount { id: "b".into(), alias: "second@example.test".into(), at: NOW - 1000, h: Some(70.), w: Some(80.), hr: Some(NOW + 6000), wr: Some(NOW + 9000), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        write_override(dir.path(), "codex", "FIRST@example.test", QuotaWindowKind::H5, Some(8.4), NOW + 5000, NOW).unwrap();
+        let mut p = build_codex_panel(&manifest, &state, NOW);
+        apply_quota_overrides(&mut p, &read_overrides(dir.path()).unwrap(), NOW);
+        assert_eq!(p.active_accounts[0].email, "second@example.test");
+        let first = &p.active_accounts[1];
+        assert_eq!(first.email, "first@example.test");
+        assert_eq!(first.status, QuotaStatus::Low);
+        let w5 = first.win_5h.as_ref().unwrap();
+        assert_eq!(w5.remaining_pct, 8.0);
+        assert!(w5.manual_override);
+        assert!(is_sort_quota_limited(first));
+        assert_eq!(p.recommended.as_deref(), Some("second"));
+        assert!(!fs::read_to_string(dir.path().join(OVERRIDES_FILE)).unwrap().contains("example.test"));
+    }
+
+    #[test]
+    fn manual_w1_zero_moves_to_limited_and_undo_restores_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = builtin_plugin_manifests().remove(0);
+        let state = CodexPluginState {
+            accounts: vec![
+                CodexStoredAccount { id: "a".into(), alias: "alpha@example.test".into(), at: NOW - 1000, h: Some(90.), w: Some(75.), hr: Some(NOW + 5000), wr: Some(NOW + 9000), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let load = |t| {
+            let mut p = build_codex_panel(&manifest, &state, t);
+            apply_quota_overrides(&mut p, &read_overrides(dir.path()).unwrap(), t);
+            p
+        };
+        write_override(dir.path(), "codex", "alpha@example.test", QuotaWindowKind::W1, Some(0.0), NOW + 9000, NOW).unwrap();
+        let p1 = load(NOW + 100);
+        assert!(p1.active_accounts.is_empty());
+        assert_eq!(p1.limited_accounts.len(), 1);
+        assert_eq!(p1.limited_accounts[0].status, QuotaStatus::WeekLocked);
+        assert!(p1.limited_accounts[0].win_1w.as_ref().unwrap().manual_override);
+        assert_eq!(p1.available_count, 0);
+
+        write_override(dir.path(), "codex", "alpha@example.test", QuotaWindowKind::W1, None, 0, NOW + 200).unwrap();
+        let p2 = load(NOW + 200);
+        assert_eq!(p2.active_accounts.len(), 1);
+        assert!(p2.limited_accounts.is_empty());
+        assert_eq!(p2.active_accounts[0].status, QuotaStatus::Ready);
+        assert_eq!(p2.active_accounts[0].win_1w.as_ref().unwrap().remaining_pct, 75.0);
+        assert!(!p2.active_accounts[0].win_1w.as_ref().unwrap().manual_override);
+    }
+
+    #[test]
+    fn newer_live_probe_and_reset_expiry_supersede_manual_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = builtin_plugin_manifests().remove(0);
+        write_override(dir.path(), "codex", "demo@example.test", QuotaWindowKind::H5, Some(5.0), NOW + 10_000, NOW).unwrap();
+        let overrides = read_overrides(dir.path()).unwrap();
+
+        // Newer live CLI probe supersedes older manual mark.
+        let newer_state = CodexPluginState {
+            accounts: vec![
+                CodexStoredAccount { id: "a".into(), alias: "demo@example.test".into(), at: NOW + 1, h: Some(66.), w: Some(80.), hr: Some(NOW + 10_000), wr: Some(NOW + 50_000), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut p_newer = build_codex_panel(&manifest, &newer_state, NOW + 1);
+        apply_quota_overrides(&mut p_newer, &overrides, NOW + 1);
+        let w5 = p_newer.active_accounts[0].win_5h.as_ref().unwrap();
+        assert_eq!(w5.remaining_pct, 66.0);
+        assert!(!w5.manual_override);
+        assert_eq!(p_newer.active_accounts[0].status, QuotaStatus::Ready);
+
+        // Expiry at reset_at_ms restores normal evaluation even with older probe timestamp.
+        let stale_state = CodexPluginState {
+            accounts: vec![
+                CodexStoredAccount { id: "a".into(), alias: "demo@example.test".into(), at: NOW - 100, h: Some(66.), w: Some(80.), hr: Some(NOW + 10_000), wr: Some(NOW + 50_000), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut p_exp = build_codex_panel(&manifest, &stale_state, NOW + 10_000);
+        apply_quota_overrides(&mut p_exp, &overrides, NOW + 10_000);
+        let w5_exp = p_exp.active_accounts[0].win_5h.as_ref().unwrap();
+        assert_eq!(w5_exp.remaining_pct, 100.0);
+        assert!(!w5_exp.manual_override);
     }
 }

@@ -27,7 +27,7 @@ pub(super) fn manual_week_row(
     plugin: &str, card: &QuotaAccountCard, now: i64, expanded: bool,
     del_btn: Option<AnyElement>, t: Theme, cx: &mut Context<ClipboardPopup>,
 ) -> AnyElement {
-    let until = card.manual_until_ms.unwrap_or(now);
+    let until = card.manual_until_ms.or_else(|| card.win_1w.as_ref().filter(|w| w.manual_override).map(|w| w.reset_at_ms)).filter(|&t| t > 0).unwrap_or(now);
     let when = if expanded { format_reset_clock(until, now) } else { format_short_countdown(until.saturating_sub(now)) };
     let label = if card.is_current { "当前 · 手动" } else { "手动" };
     let pct = card.win_1w.as_ref().map(|w| format!(" · 余{:.0}%", w.remaining_pct)).unwrap_or_default();

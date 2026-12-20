@@ -1,5 +1,6 @@
 //! Low-level Windows Win32 & WinRT integration for RustClip.
 
+pub mod auto_login;
 pub mod caret;
 pub mod clipboard;
 pub mod crypto;
