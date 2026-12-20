@@ -91,24 +91,25 @@ impl SelectionFrame {
 impl ClipboardPopup {
     pub(super) fn render_selection_slot(&mut self, width: f32, window: &Window, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let bar = self.render_multi_select_bar(width, window, theme, cx);
-        let (previous, generation, popup) = (self.selection_frame, self.open_gen, cx.weak_entity());
-        div().w_full().flex_shrink_0().children(bar).on_children_prepainted(move |bounds, window, cx| {
-            let bar_px = bounds.first().map_or(0, |b| (b.size.height.as_f32() * window.scale_factor()).round() as i32);
-            if bar_px == previous.map_or(0, |f| f.bar_px) { return; }
-            let popup = popup.clone();
-            cx.spawn(async move |cx| {
+        let (previous, generation) = (self.selection_frame, self.open_gen);
+        // Only resize the native window at the boundaries, never on intermediate frames.
+        let target_bar_px = if bar.is_some() {
+            (SELECTION_BAR_HEIGHT * window.scale_factor()).round() as i32
+        } else { 0 };
+        if target_bar_px != previous.map_or(0, |f| f.bar_px) {
+            cx.spawn(async move |popup, cx| {
                 let Ok(Some(hwnd)) = popup.update(cx, |v, cx| {
                     if !v.visible || v.open_gen != generation || v.window_drag.is_some()
                         || v.preview_image.is_some() || v.selection_frame != previous
-                        || v.selection_bar_visible() != (bar_px > 0) { return None; }
-                    if bar_px > 0 && let Some(frame) = v.selection_frame.as_mut() {
-                        frame.bar_px = bar_px; v.list_state.remeasure(); cx.notify(); return None;
+                        || (target_bar_px == 0 && v.selection_bar_visible()) { return None; }
+                    if target_bar_px > 0 && let Some(frame) = v.selection_frame.as_mut() {
+                        frame.bar_px = target_bar_px; v.list_state.remeasure(); cx.notify(); return None;
                     }
                     v.hwnd_raw
                 }) else { return; };
                 let (Some(cur), Some((work, dpi))) = (query_hwnd_screen_rect(hwnd), monitor_work_area_for_hwnd(hwnd)) else { return; };
                 let normal = previous.map_or(cur, |f| f.restore(cur));
-                let next = (bar_px > 0).then(|| SelectionFrame::fit(normal, bar_px, work, dpi.max(96) as f32 / 96.));
+                let next = (target_bar_px > 0).then(|| SelectionFrame::fit(normal, target_bar_px, work, dpi.max(96) as f32 / 96.));
                 let rect = next.map_or(normal, |f| f.expanded);
                 if rect != cur && set_popup_client_rect(hwnd, rect.left, rect.top, rect.width(), rect.height()).is_err() { return; }
                 let _ = popup.update(cx, |v, cx| {
@@ -117,7 +118,8 @@ impl ClipboardPopup {
                     }
                 });
             }).detach();
-        })
+        }
+        div().w_full().flex_shrink_0().children(bar)
     }
 
     pub(super) fn finish_window_drag(&mut self, cx: &mut Context<Self>) -> bool {

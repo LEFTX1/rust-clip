@@ -113,6 +113,7 @@ fn main() {
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
             titlebar: None, window_background: WindowBackgroundAppearance::Blurred, focus: true, show: true,
+            inactive_frame_interval: None,
             kind: WindowKind::PopUp, is_movable: true, is_resizable: false, ..Default::default()
         };
         let e = Arc::clone(&engine);

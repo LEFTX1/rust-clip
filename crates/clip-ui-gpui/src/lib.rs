@@ -35,6 +35,9 @@ pub fn run_gpui_app(
             titlebar: None,
             window_background: WindowBackgroundAppearance::Blurred,
             focus: false, // Never steal foreground activation on popup creation.
+            // Win+V intentionally leaves the paste target active. The default
+            // inactive-window cap would throttle normal popup interactions to 30 Hz.
+            inactive_frame_interval: None,
             show: start_visible,
             kind: WindowKind::PopUp,
             is_movable: true,

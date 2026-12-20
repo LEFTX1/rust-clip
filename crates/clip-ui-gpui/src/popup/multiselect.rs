@@ -85,7 +85,9 @@ impl ClipboardPopup {
         }
     }
 
-    pub(super) fn toggle_multi_select_mode(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_multi_select_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.active_tab == ActiveTab::Accounts { self.pause_accounts_session(window, cx); }
+        if self.security_open { self.close_settings_security(window, cx); }
         if self.multi_select && !self.settings_open && !matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) {
             self.exit_multi_select(cx);
         } else { self.enter_multi_select(None, cx); }
@@ -94,7 +96,7 @@ impl ClipboardPopup {
     pub(super) fn enter_multi_select(&mut self, initial_id: Option<i64>, cx: &mut Context<Self>) {
         self.settings_open = false; self.more_open = false; self.editor = None; self.expanded = None;
         if matches!(self.active_tab, ActiveTab::Snippets | ActiveTab::Accounts) {
-            self.active_tab = ActiveTab::All; self.refresh_list_with_cx(cx);
+            self.active_tab = ActiveTab::All; self.ensure_feed(cx);
         }
         self.multi_select = true; self.batch_delete_deadline = None;
         if let Some(id) = initial_id && !self.selected_order.contains(&id) {
@@ -106,8 +108,8 @@ impl ClipboardPopup {
 
     pub(super) fn exit_multi_select(&mut self, cx: &mut Context<Self>) {
         self.sweep = None; self.batch_more = false; self.multi_select = false;
-        self.selection_cache = None; self.selected_order.clear(); self.selection_scroll = None;
-        self.save_selection(cx);
+        self.selection_cache = None; self.selection_scroll = None;
+        if !self.selected_order.is_empty() { self.selected_order.clear(); self.save_selection(cx); }
         self.last_multi_anchor = None; self.merge_panel_open = false;
         self.merge_preview_cache = None; self.batch_delete_deadline = None; cx.notify();
     }
@@ -443,14 +445,17 @@ impl ClipboardPopup {
     }
 
     pub(super) fn render_multi_select_bar(&mut self, width: f32, window: &Window, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.selection_bar_visible() { return None; }
-        if self.selection_cache.as_ref().is_none_or(|c| c.drawer != self.merge_panel_open || c.order != self.selected_order) {
+        if !self.visible || self.settings_open || self.preview_image.is_some()
+            || matches!(self.active_tab, ActiveTab::Snippets | ActiveTab::Accounts)
+            || !self.folds.selection.mounted() { return None; }
+        let drawer = self.folds.merge.mounted();
+        if self.selection_cache.as_ref().is_none_or(|c| c.drawer != drawer || c.order != self.selected_order) {
             let mut thumbs = Vec::new();
-            let summary = self.build_summary(self.merge_panel_open, &mut thumbs);
+            let summary = self.build_summary(drawer, &mut thumbs);
             self.selection_cache = Some(SelectionCache {
                 order: self.selected_order.clone(),
                 positions: self.selected_order.iter().enumerate().map(|(i, &id)| (id, i)).collect(),
-                drawer: self.merge_panel_open, summary: Arc::new(summary), thumbs,
+                drawer, summary: Arc::new(summary), thumbs,
             });
         }
         let sum = self.selection_cache.as_ref().unwrap().summary.clone();
@@ -461,16 +466,23 @@ impl ClipboardPopup {
 
         let mut container = div().w_full().min_h(px(SELECTION_BAR_HEIGHT)).flex_shrink_0()
             .bg(theme.header_bg).border_t_1().border_color(theme.border_strong).flex().flex_col();
-        if self.merge_panel_open && sum.count > 0 { container = container.child(self.render_merge_drawer(&sum, window, theme, cx)); }
-        if self.batch_more {
+        let merge = self.folds.merge.amount();
+        let more = self.folds.more.amount();
+        if self.folds.merge.mounted() && sum.count > 0 {
+            container = container.child(div().w_full().overflow_hidden().max_h(px(merge * 268.))
+                .opacity(merge.min(1.)).child(self.render_merge_drawer(&sum, window, theme, cx)));
+        }
+        if self.folds.more.mounted() && attachments {
             let act = move |id: &'static str, lbl: &'static str, fg: Rgba| {
                 ui::role_btn(id, lbl).px(px(8.)).py(px(5.)).rounded(px(6.)).text_size(px(11.)).text_color(fg).hover(move |s| s.bg(theme.pill_active)).child(lbl)
             };
-            container = container.child(ui::row_between(4.).px(px(12.)).py(px(6.)).bg(theme.drawer_bg)
+            let more_row = ui::row_between(4.).px(px(12.)).py(px(6.)).bg(theme.drawer_bg)
                 .child(act("extra-paths", "复制路径", theme.text_secondary).on_click(cx.listener(|v, _, _, cx| v.copy_upload_paths(cx))))
                 .child(act("extra-sequence", "手动逐张", theme.text_secondary).on_click(cx.listener(|v, _, w, cx| v.execute_start_sequential_paste(w, cx))))
                 .child(act("extra-pin", if sum.all_pinned { "取消置顶" } else { "置顶" }, theme.text_secondary).on_click(cx.listener(|v, _, _, cx| v.execute_batch_pin(cx))))
-                .child(act("extra-delete", if confirm_del { "确认删除" } else { "删除" }, theme.danger).on_click(cx.listener(|v, _, _, cx| v.execute_batch_delete(cx)))));
+                .child(act("extra-delete", if confirm_del { "确认删除" } else { "删除" }, theme.danger).on_click(cx.listener(|v, _, _, cx| v.execute_batch_delete(cx))));
+            container = container.child(div().w_full().overflow_hidden().max_h(px(38. * more))
+                .opacity(more.min(1.)).child(more_row));
         }
 
         let bar_btn = |id: &'static str, lbl: &'static str, bg: Rgba, bd: Rgba, fg: Rgba, enabled: bool| {
@@ -492,7 +504,10 @@ impl ClipboardPopup {
                             .hover(move |s| s.bg(theme.pill_active)).on_click(cx.listener(|t, _, _, cx| t.start_long_image(cx))).child("拼长图"))
                         .child(ui::role_btn("ms-image-more", "更多图片操作").px(px(4.)).py(px(2.)).rounded(px(5.))
                             .text_color(if self.batch_more { theme.accent } else { theme.text_secondary }).hover(move |s| s.bg(theme.card_hover))
-                            .on_click(cx.listener(|t, _, _, cx| { t.merge_panel_open = false; t.batch_more = !t.batch_more; cx.notify(); })).child("更多")))
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.merge_panel_open = false; t.batch_more = !t.batch_more;
+                                cx.notify();
+                            })).child("更多")))
                     .when(sum.count > 0, |v| v
                         .child(ui::row(3.).id("ms-toggle-drawer").cursor_pointer().px(px(6.)).py(px(2.)).rounded(px(5.))
                             .bg(if self.merge_panel_open { theme.accent_soft } else { theme.card_bg })
@@ -540,10 +555,10 @@ impl ClipboardPopup {
                         .when(confirm_del, |b| b.font_weight(gpui::FontWeight::SEMIBOLD))
                         .when(en, |b| b.on_click(cx.listener(|t, _, _, cx| t.execute_batch_delete(cx))))))}));
 
-        if cx.reduce_motion() { Some(container.into_any_element()) }
-        else {
-            Some(container.with_animation("selection-bar-in", Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()), |b, t| b.opacity(0.6 + 0.4 * t)).into_any_element())
-        }
+        let p = self.folds.selection.amount();
+        let height = SELECTION_BAR_HEIGHT + merge * 268. + more * 38.;
+        Some(div().w_full().overflow_hidden().max_h(px(p * height)).opacity(p.min(1.))
+            .child(container.mt(px(12. * (1. - p)))).into_any_element())
     }
 
     fn render_merge_drawer(&self, sum: &SelectionSummary, window: &Window, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {

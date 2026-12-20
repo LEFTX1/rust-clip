@@ -79,7 +79,7 @@ impl QuickLoginBundle {
 pub(super) struct AccountsState {
     pub active: bool, pub vault: Option<AccountsVault>, pub needs_unlock: bool, pub busy: bool,
     pub page: AccountsPage, pub revealed: Option<(String, Instant)>, pub quota: QuotaViewState,
-    pub quick_login: Option<QuickLoginBundle>,
+    pub quick_login: Option<QuickLoginBundle>, pub list_state: gpui::ListState,
     vault_epoch: u64, quick_login_epoch: u64,
     quick_login_task: Option<gpui::Task<()>>, email_otp_task: Option<gpui::Task<()>>, otp_pulse_task: Option<gpui::Task<()>>,
     totp_epoch: u64, totp_task: Option<gpui::Task<()>>,
@@ -99,6 +99,7 @@ impl AccountsState {
         Self {
             active: false, vault: None, needs_unlock: false, busy: false, page: AccountsPage::List,
             revealed: None, quota: QuotaViewState::default(), quick_login: None,
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
             vault_epoch: 0, quick_login_epoch: 0, quick_login_task: None, email_otp_task: None,
             otp_pulse_task: None, totp_epoch: 0, totp_task: None,
             site_input: mk("acc-site", "Agent 平台", "例如 Codex / Antigravity / Claude", false, cx),
@@ -127,9 +128,12 @@ impl AccountsState {
     }
     pub(super) fn clear_sensitive_inputs(&self, window: &Window, cx: &mut Context<ClipboardPopup>) {
         for inp in [&self.pass_input, &self.totp_input, &self.master_input, &self.master_confirm_input] {
-            inp.update(cx, |i, cx| { i.clear(window, cx); i.set_masked(true, cx); });
+            let dirty = { let r = inp.read(cx); !r.text().is_empty() || !r.is_masked() };
+            if dirty { inp.update(cx, |i, cx| { i.clear(window, cx); i.set_masked(true, cx); }); }
         }
-        self.extra_link_input.update(cx, |i, cx| i.clear(window, cx));
+        if !self.extra_link_input.read(cx).text().is_empty() {
+            self.extra_link_input.update(cx, |i, cx| i.clear(window, cx));
+        }
     }
 }
 
@@ -158,6 +162,7 @@ impl ClipboardPopup {
     pub(super) fn open_accounts_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false; self.more_open = false; self.editor = None;
         self.filter_open = false; self.expanded = None;
+        self.cancel_feed_job();
         self.active_tab = ActiveTab::Accounts;
         self.view_gen = self.view_gen.wrapping_add(1);
         self.enter_accounts_session(window, cx);
@@ -185,6 +190,9 @@ impl ClipboardPopup {
         self.security_open = false;
         self.accounts.clear_sensitive_inputs(window, cx);
         if self.active_tab != ActiveTab::Accounts {
+            self.accounts.quota.clear_totp_cache();
+            self.accounts.quota.invalidate_rows();
+            self.accounts.list_state.reset(0);
             self.accounts.vault_epoch = self.accounts.vault_epoch.wrapping_add(1);
             self.accounts.vault = None; self.accounts.needs_unlock = false; self.accounts.busy = false;
             if self.accounts.active { end_accounts(); self.accounts.active = false; }
@@ -211,6 +219,7 @@ impl ClipboardPopup {
             match res {
                 Ok(Some(v)) => {
                     view.accounts.vault = Some(v); view.accounts.needs_unlock = false;
+                    view.accounts.quota.bump_vault_ver();
                     view.accounts.quota.clear_totp_cache();
                     if start_totp { view.ensure_totp_ticker(cx); }
                     cx.notify();
@@ -221,11 +230,30 @@ impl ClipboardPopup {
         });
     }
 
+    /// Pauses the Accounts tab while the popup stays visible (called on tab switch).
+    /// Keeps DPAPI auto-unlock vault, TOTP cache, dashboard, and virtual list warm for instant switches;
+    /// still wipes master-password vaults immediately.
+    pub(super) fn pause_accounts_session(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.accounts.vault.as_ref().is_none_or(|v| v.uses_password()) {
+            self.leave_accounts_session(window, cx);
+            return;
+        }
+        self.accounts.totp_epoch = self.accounts.totp_epoch.wrapping_add(1);
+        self.accounts.totp_task = None;
+        self.accounts.revealed = None;
+        self.accounts.page = AccountsPage::List;
+        self.accounts.clear_sensitive_inputs(window, cx);
+        // The clipboard monitor follows tab visibility, independently of the DPAPI cache.
+        if self.accounts.active { end_accounts(); self.accounts.active = false; }
+    }
+
     pub(super) fn leave_accounts_session(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.accounts.vault_epoch = self.accounts.vault_epoch.wrapping_add(1);
         self.accounts.totp_epoch = self.accounts.totp_epoch.wrapping_add(1);
         self.accounts.totp_task = None; self.accounts.vault = None;
         self.accounts.quota.clear_totp_cache();
+        self.accounts.quota.invalidate_rows();
+        self.accounts.list_state.reset(0);
         self.accounts.needs_unlock = false; self.accounts.busy = false;
         self.accounts.revealed = None; self.accounts.page = AccountsPage::List;
         self.accounts.clear_sensitive_inputs(window, cx);
@@ -250,9 +278,9 @@ impl ClipboardPopup {
                     let mut dirty = v.tick_quota_freshness(now, cx);
                     if v.accounts.revealed.as_ref().is_some_and(|(_, u)| Instant::now() >= *u) { v.accounts.revealed = None; dirty = true; }
                     if now / 60_000 != last_min { last_min = now / 60_000; dirty = true; }
-                    let has_2fa = v.accounts.vault.as_ref().is_some_and(|vt| vt.items.iter().any(|e| !e.second.trim().is_empty()));
-                    if dirty || has_2fa || v.accounts.quota.reset_loading || v.accounts.quota.any_probe_running() { cx.notify(); }
-                    v.kick_quota_anim_if_needed(cx);
+                    let top = v.accounts.list_state.logical_scroll_top().item_ix;
+                    let vis_2fa = v.accounts.vault.as_ref().is_some_and(|vt| v.accounts.quota.visible_range_has_2fa(top, 8, &vt.items));
+                    if dirty || vis_2fa || v.accounts.quota.reset_loading || v.accounts.quota.any_probe_running() { cx.notify(); }
                     true
                 }).unwrap_or(false);
                 if !keep { break; }
@@ -638,6 +666,7 @@ impl ClipboardPopup {
                     let _ = clip_core::restore_quota_account(&AccountsVault::quota_dir(self.engine.data_dir()), pid, &email);
                     self.reload_quota_dashboard_fast(cx);
                 }
+                self.accounts.quota.bump_vault_ver();
                 self.accounts.quota.clear_totp_cache();
                 self.accounts.clear_sensitive_inputs(window, cx);
                 self.accounts.page = AccountsPage::List;
@@ -667,6 +696,7 @@ impl ClipboardPopup {
         if let Some(pid) = removed.as_ref().and_then(quota_plugin_for_entry) {
             let _ = clip_core::delete_quota_account(&AccountsVault::quota_dir(self.engine.data_dir()), pid, &removed.unwrap().user);
         }
+        self.accounts.quota.bump_vault_ver();
         self.reload_quota_dashboard_fast(cx);
         self.accounts.clear_sensitive_inputs(window, cx);
         self.accounts.page = AccountsPage::List;
@@ -715,6 +745,7 @@ impl ClipboardPopup {
                 let qdir = AccountsVault::quota_dir(self.engine.data_dir());
                 for (pid, email) in targets { let _ = clip_core::restore_quota_account(&qdir, pid, &email); }
                 self.reload_quota_dashboard_fast(cx);
+                self.accounts.quota.bump_vault_ver();
                 self.accounts.quota.clear_totp_cache();
                 self.accounts.page = AccountsPage::List;
                 self.set_toast(format!("已加密保存 {added} 条 Agent 账号"), false, cx);
@@ -738,6 +769,7 @@ impl ClipboardPopup {
                 match res {
                     Ok(v) => {
                         view.accounts.vault = Some(v); view.accounts.needs_unlock = false; view.accounts.page = AccountsPage::List;
+                        view.accounts.quota.bump_vault_ver();
                         view.accounts.quota.clear_totp_cache();
                         if view.active_tab == ActiveTab::Accounts { view.ensure_totp_ticker(cx); }
                         view.set_toast("账号库已解锁", false, cx);

@@ -151,7 +151,7 @@ impl ClipboardPopup {
 
     fn open_settings_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_open { self.toggle_search_bar(window, cx); }
-        if self.active_tab == ActiveTab::Accounts { self.leave_accounts_session(window, cx); self.active_tab = ActiveTab::All; }
+        if self.active_tab == ActiveTab::Accounts { self.pause_accounts_session(window, cx); self.active_tab = ActiveTab::All; self.ensure_feed(cx); }
         if self.security_open { self.close_settings_security(window, cx); }
         self.settings_open = true; self.more_open = false; self.editor = None; self.clear_deadline = None;
         self.view_gen = self.view_gen.wrapping_add(1); self.refresh_stats(); cx.notify();

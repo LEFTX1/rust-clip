@@ -44,11 +44,11 @@ use clip_win32::process::capture_foreground_window;
 use clip_win32::tray::{SystemTray, TrayAction};
 use clip_win32::{SystemBackdrop, WindowSnapshot};
 use gpui::{
-    Animation, AnimationExt as _, AnimationPhase, AnyElement, App, ClickEvent, Context,
+    AnimationExt as _, AnimationPhase, AnyElement, App, ClickEvent, Context,
     CursorStyle, ElementId, Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding,
     ListAlignment, ListState, MouseButton, MouseDownEvent, ObjectFit, Render, Rgba, Role,
     SharedString, SpringAnimation, SpringConfig, Subscription, Window, actions, div,
-    ease_out_quint, img, list, prelude::*, px, rgba,
+    img, list, prelude::*, px, rgba,
 };
 use menu::{category, menu_label};
 use std::collections::{HashMap, HashSet};
@@ -82,6 +82,9 @@ actions!(clip_popup, [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab { All, Accounts, Pinned, Media, Shortcut(Key), Snippets, Vault }
+#[derive(PartialEq, Eq)]
+struct FeedKey(ActiveTab, FeedFilter, Option<Key>, String);
+
 impl ActiveTab {
     fn label(&self) -> &'static str {
         match self {
@@ -165,6 +168,10 @@ pub struct ClipboardPopup {
     menu: MenuLayout,
     editor: Option<Section>,
     expanded: Option<CardExpansion>,
+    folds: motion::Folds,
+    feed_cache_key: Option<FeedKey>,
+    feed_dirty: bool,
+    tab_slide_dir: f32,
     multi_select: bool,
     selection_frame: Option<resize::SelectionFrame>,
     ctrl_tap_armed: bool,
@@ -191,7 +198,7 @@ pub struct ClipboardPopup {
     selected_idx: usize,
     selected_snippet_idx: usize,
 
-    open_gen: u64, view_gen: u64, drawer_gen: u64, toast_gen: u64, preview_gen: u64,
+    open_gen: u64, view_gen: u64, toast_gen: u64, preview_gen: u64,
 
     auth_cache: HashMap<i64, AuthPreview>,
     auth_totp_cache: HashMap<i64, (u64, TotpCode)>,
@@ -336,6 +343,7 @@ impl ClipboardPopup {
             settings_open: false, security_open: false, more_open: false, list_state, has_more: false,
             clear_deadline: None, _subscriptions: subscriptions, active_tab: ActiveTab::All,
             feed_filter: FeedFilter::default(), filter_open: false, media_filter: None, expanded: None,
+            folds: motion::Folds::default(), feed_cache_key: None, feed_dirty: true, tab_slide_dir: 1.,
             multi_select: !selected_order.is_empty(), selection_frame: None, ctrl_tap_armed: false,
             selected_order, selection_cache: None, selection_dirty: true, last_multi_anchor: None,
             selection_scroll: None, attachment_press: None, image_action: ImageAction::Idle,
@@ -343,7 +351,7 @@ impl ClipboardPopup {
             merge_sep: MergeSeparator::Newline, merge_dedup: false, merge_preview_cache: None,
             batch_delete_deadline: None, accounts, items: Vec::new(), image_rows: Vec::new(),
             snippets: Vec::new(), selected_idx: 0, selected_snippet_idx: 0,
-            open_gen: 1, view_gen: 1, drawer_gen: 1, toast_gen: 1, preview_gen: 1,
+            open_gen: 1, view_gen: 1, toast_gen: 1, preview_gen: 1,
             auth_cache: HashMap::new(), auth_totp_cache: HashMap::new(),
             search_chips_cache: Vec::new(), search_chips_dirty: true,
             match_reasons_cache: HashMap::new(), paste_stack_cache: None,
@@ -442,8 +450,12 @@ impl ClipboardPopup {
                     self.expanded_text_cache = None;
                     self.selection_dirty = true;
                     self.search_chips_dirty = true;
+                    self.feed_dirty = true;
                     self.match_reasons_cache.clear();
-                    if self.visible { self.refresh_list_with_cx(cx); self.refresh_stats_async(cx); cx.notify(); }
+                    if self.visible && !matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) {
+                        self.schedule_search(cx, false, false);
+                        self.refresh_stats_async(cx);
+                    }
                 }
                 CoreEvent::PasteStackChanged { .. } => { self.refresh_paste_stack_cache(); cx.notify(); }
                 CoreEvent::Toast { message, is_warning } => self.set_toast(message, is_warning, cx),
@@ -478,7 +490,9 @@ impl ClipboardPopup {
         self.engine.set_last_external_target(self.prev_window.clone());
         self.apply_theme_from_config(cx);
         self.cancel_search();
-        self.search_open = false; self.settings_open = false; self.security_open = false; self.more_open = false;
+        self.feed_dirty = true;
+        self.search_open = false; self.folds = motion::Folds::default();
+        self.settings_open = false; self.security_open = false; self.more_open = false;
         self.editor = None; self.take_preview(cx); self.preview_saved_rect = None;
         self.selection_frame = None; self.window_drag = None;
         if !self.multi_select || matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) { self.active_tab = ActiveTab::All; }
@@ -492,22 +506,20 @@ impl ClipboardPopup {
         // Load feed asynchronously so Win+V shows immediately without stalling on SQLite/stats disk I/O.
         let (restore_scroll, open_gen) = (self.multi_select.then(|| self.selection_scroll.take()).flatten(), self.open_gen);
         let min_limit = restore_scroll.as_ref().map_or(PAGE_SIZE, |(_, pos)| (pos.item_ix + PAGE_SIZE).max(PAGE_SIZE));
+        let load_epoch = self.search_epoch;
         let validate_sel = self.multi_select && self.selection_dirty && !self.selected_order.is_empty();
         let sel_ids = validate_sel.then(|| self.selected_order.clone());
         let (reader, engine) = (self.page_reader(0, min_limit), Arc::clone(&self.engine));
         let load_task = cx.background_executor().spawn(async move {
             let page = reader();
-            let valid_sel = sel_ids.map(|mut ids| {
-                ids.retain(|id| !matches!(engine.store().get_item_arc(*id), Err(clip_store::StoreError::NotFound(_))));
-                ids
-            });
+            let valid_sel = sel_ids.map(|ids| Self::check_selection(&engine, ids));
             (page, valid_sel)
         });
         cx.spawn(async move |this, cx| {
             let (page, valid_sel) = load_task.await;
             let _ = this.update(cx, |v, cx| {
-                if !v.visible || v.open_gen != open_gen { return; }
-                if let Some(ids) = valid_sel {
+                if !v.visible || v.open_gen != open_gen || v.search_epoch != load_epoch { return; }
+                if let Some((before, ids)) = valid_sel && v.selected_order == before {
                     v.selection_dirty = false;
                     if ids.len() != v.selected_order.len() {
                         v.selected_order = ids; v.selection_cache = None; v.batch_delete_deadline = None; v.merge_preview_cache = None;
@@ -570,7 +582,7 @@ impl ClipboardPopup {
         self.ctrl_tap_armed = false; self.wheel.stop(); self.batch_more = false;
         self.release_long_page(cx);
         self.visible = false; self.window_pinned = false; self.toast = None; self.clear_deadline = None;
-        self.cancel_search(); self.search_open = false;
+        self.cancel_search(); self.search_open = false; self.folds = motion::Folds::default();
         self.close_settings_security(window, cx);
         self.settings_open = false; self.more_open = false; self.editor = None; self.expanded = None;
         self.take_preview(cx); self.preview_saved_rect = None; self.selection_frame = None; self.window_drag = None;
@@ -578,6 +590,7 @@ impl ClipboardPopup {
         self.attachment_press = None; self.merge_preview_cache = None; self.batch_delete_deadline = None;
         self.search_input.update(cx, |i, cx| i.clear(window, cx));
         self.selection_cache = None; self.time_labels.clear(); self.items.clear(); self.image_rows.clear();
+        self.feed_cache_key = None; self.feed_dirty = true;
         self.list_state.reset(0); self.cool_thumbnails(cx);
         self.file_mtime_cache.clear(); self.file_mtime_pending.clear();
         self.auth_cache.clear(); self.auth_totp_cache.clear(); self.match_reasons_cache.clear();
@@ -619,6 +632,8 @@ impl ClipboardPopup {
 
     fn replace_feed(&mut self, page: (Vec<Arc<ClipItem>>, bool)) {
         self.wheel.stop(); (self.items, self.has_more) = page;
+        self.feed_cache_key = Some(self.feed_key());
+        self.feed_dirty = false;
         self.image_rows.clear(); self.index_images_from(0);
     }
 
@@ -627,9 +642,37 @@ impl ClipboardPopup {
         index_image_rows(&mut self.image_rows, start, self.items[start..].iter().map(|i| i.kind == ItemKind::Image || CoreEngine::is_single_image_file(i)));
     }
 
-    fn cancel_search(&mut self) {
+    fn check_selection(engine: &CoreEngine, ids: Vec<i64>) -> (Vec<i64>, Vec<i64>) {
+        let valid = ids.iter().copied().filter(|&id| !matches!(engine.store().get_item_arc(id),
+            Err(clip_store::StoreError::NotFound(_)))).collect();
+        (ids, valid)
+    }
+
+    fn feed_key(&self) -> FeedKey {
+        FeedKey(self.active_tab, self.feed_filter, self.media_filter, self.search_query.clone())
+    }
+
+    fn ensure_feed(&mut self, cx: &mut Context<Self>) {
+        if self.feed_cache_key.as_ref() != Some(&self.feed_key()) {
+            // Don't expose cards from a different tab (especially Vault) during an async read.
+            self.items.clear();
+            self.image_rows.clear();
+            self.list_state.reset(0);
+            self.has_more = false;
+            self.feed_cache_key = None;
+            self.feed_dirty = true;
+        }
+        if self.feed_dirty { self.schedule_search(cx, false, false); }
+    }
+
+    fn cancel_feed_job(&mut self) {
+        self.feed_dirty |= self.search_busy;
         self.search_epoch = self.search_epoch.wrapping_add(1);
         self.search_job = None; self.search_busy = false; self.paging = false;
+    }
+
+    fn cancel_search(&mut self) {
+        self.cancel_feed_job();
         self.search_query.clear(); self.match_reasons_cache.clear();
     }
 
@@ -640,14 +683,28 @@ impl ClipboardPopup {
         let (epoch, require_search) = (self.search_epoch, self.search_open);
         self.paging = append; self.search_busy = !append;
         let debounce_ms = if typing && !self.search_query.is_empty() { 75 } else { 0 };
+        let validate = !append && self.multi_select && self.selection_dirty && !self.selected_order.is_empty();
+        let selection = validate.then(|| (self.engine.clone(), self.selected_order.clone()));
         let read = self.page_reader(if append { old.saturating_sub(1) } else { 0 }, PAGE_SIZE + usize::from(append));
         let exec = cx.background_executor().clone();
         self.search_job = Some(cx.spawn(async move |this, cx| {
             if debounce_ms > 0 { exec.timer(Duration::from_millis(debounce_ms)).await; }
-            let (rows, more) = exec.spawn(async move { read() }).await;
+            let ((rows, more), checked) = exec.spawn(async move {
+                let checked = selection.map(|(engine, ids)| Self::check_selection(&engine, ids));
+                (read(), checked)
+            }).await;
             let _ = this.update(cx, |v, cx| {
                 if v.search_epoch != epoch || !v.visible || (require_search && !v.search_open) { return; }
                 v.search_busy = false; v.paging = false;
+                if let Some((ids, valid)) = checked && ids == v.selected_order {
+                    v.selection_dirty = false;
+                    if ids != valid {
+                        v.selected_order = valid;
+                        v.selection_cache = None; v.batch_delete_deadline = None; v.merge_preview_cache = None;
+                        if v.selected_order.is_empty() { v.merge_panel_open = false; }
+                        else if v.merge_panel_open { v.refresh_merge_preview(cx); }
+                    }
+                }
                 if append {
                     if old != v.items.len() || rows.first().map(|i| i.id) != v.items.last().map(|i| i.id) {
                         v.refresh_list_with_cx(cx); return;
@@ -656,8 +713,9 @@ impl ClipboardPopup {
                     v.index_images_from(old);
                     v.list_state.splice(old..old, v.items.len() - old);
                 } else {
-                    let same = rows.len() == v.items.len() && rows.iter().zip(&v.items).all(|(a, b)| a.id == b.id && a.last_used_at == b.last_used_at && a.pinned == b.pinned);
-                    if !same { v.replace_feed((rows, more)); v.list_state.reset(v.items.len()); }
+                    let same = rows.len() == v.items.len() && rows.iter().zip(&v.items).all(|(a, b)| a.id == b.id);
+                    v.replace_feed((rows, more));
+                    if !same { v.list_state.reset(v.items.len()); }
                     if typing && !v.items.is_empty() { v.list_state.scroll_to_reveal_item(0); }
                     v.selected_idx = v.selected_idx.min(v.items.len().saturating_sub(1));
                 }
@@ -667,6 +725,10 @@ impl ClipboardPopup {
     }
 
     fn refresh_list_with_cx(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) {
+            self.feed_dirty = true;
+            return;
+        }
         if self.multi_select && self.selection_dirty && !self.selected_order.is_empty() {
             self.selection_dirty = false;
             let old_len = self.selected_order.len();
@@ -678,13 +740,14 @@ impl ClipboardPopup {
             }
         }
         if self.search_open { self.schedule_search(cx, false, false); return; }
+        self.cancel_feed_job();
         self.replace_feed(self.page_reader(0, PAGE_SIZE)());
         self.list_state.reset(self.items.len());
         self.selected_idx = self.selected_idx.min(self.items.len().saturating_sub(1));
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.search_busy || self.paging || !self.has_more { return; }
+        if self.search_busy || self.paging || !self.has_more || matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) { return; }
         self.schedule_search(cx, false, true);
     }
 
@@ -906,7 +969,7 @@ impl ClipboardPopup {
             && !matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets)
     }
 
-    fn toggle_multi_select(&mut self, _: &ToggleMultiSelect, _: &mut Window, cx: &mut Context<Self>) { self.toggle_multi_select_mode(cx); }
+    fn toggle_multi_select(&mut self, _: &ToggleMultiSelect, w: &mut Window, cx: &mut Context<Self>) { self.toggle_multi_select_mode(w, cx); }
 
     fn delete_selected(&mut self, _: &DeleteSelected, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(it) = self.items.get(self.selected_idx).cloned() && self.engine.store().delete_item(it.id).is_ok() {
@@ -1063,7 +1126,7 @@ impl ClipboardPopup {
                     .px(px(6.5)).py(px(1.5)).rounded(px(99.)).bg(if total > 25 { theme.accent_soft } else { theme.pill_active }).font_weight(FontWeight::SEMIBOLD))
                 .children(self.render_header_update_badge(theme, cx)))
             .child(ui::row(2.5)
-                .child(hdr_btn("hdr-multi", "icons/check-square.svg", self.multi_select && !self.settings_open, false).on_click(cx.listener(|t, _, _, cx| t.toggle_multi_select_mode(cx))))
+                .child(hdr_btn("hdr-multi", "icons/check-square.svg", self.multi_select && !self.settings_open, false).on_click(cx.listener(|t, _, w, cx| t.toggle_multi_select_mode(w, cx))))
                 .child(hdr_btn("hdr-longshot", "icons/longshot.svg", false, false).on_click(cx.listener(|t, _, w, cx| t.start_scroll_capture(w, cx))))
                 .children(self.menu.tools.iter().map(|&tool| {
                     let (id, path, on) = match tool {
@@ -1079,7 +1142,7 @@ impl ClipboardPopup {
                         Key::Theme => t.quick_toggle_dark_light(cx),
                         Key::Settings | Key::More => {
                             if t.search_open { t.toggle_search_bar(w, cx); }
-                            if t.active_tab == ActiveTab::Accounts { t.leave_accounts_session(w, cx); t.active_tab = ActiveTab::All; }
+                            if t.active_tab == ActiveTab::Accounts { t.pause_accounts_session(w, cx); t.active_tab = ActiveTab::All; t.ensure_feed(cx); }
                             if t.security_open { t.close_settings_security(w, cx); }
                             let is_menu = tool == Key::More;
                             let same = t.settings_open && t.editor.is_some() == is_menu && (is_menu || !t.more_open);
@@ -1096,9 +1159,9 @@ impl ClipboardPopup {
     }
 
     fn render_spring_search_bar(&mut self, window: &Window, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.search_open && !self.settings_open;
-        let show_chips = open && self.active_tab != ActiveTab::Accounts;
-        if show_chips { self.refresh_search_chips_if_dirty(); }
+        if !self.folds.search.mounted() { return div().h(px(0.)).overflow_hidden().into_any_element(); }
+        let show_chips = self.active_tab != ActiveTab::Accounts;
+        if show_chips && self.search_open { self.refresh_search_chips_if_dirty(); }
         let open_h = if self.active_tab != ActiveTab::Accounts { 72. } else { 44. };
         let chips = if show_chips { self.search_chips_cache.clone() } else { Vec::new() };
         let active_tokens: Vec<&str> = self.search_query.split_whitespace().collect();
@@ -1132,13 +1195,31 @@ impl ClipboardPopup {
                             let fh = t.search_input.read(cx).focus_handle(cx); w.focus(&fh, cx);
                         })).child(chip.label)
                 }))));
-        if cx.reduce_motion() {
-            if open { content.h(px(open_h)).into_any_element() } else { div().h(px(0.)).overflow_hidden().into_any_element() }
-        } else {
-            content.with_spring("search-fold-spring",
-                SpringAnimation::new(SpringConfig::new(840., 54., 1.)).to(AnimationPhase(if open { 1. } else { 0. })).with_epsilon(0.004),
-                move |el, p| { let p = p.0.clamp(0., 1.); el.h(px(p * open_h)).opacity(p) }).into_any_element()
+        let p = self.folds.search.amount();
+        content.flex_shrink_0().h(px(p * open_h)).opacity(p.min(1.)).into_any_element()
+    }
+
+    fn switch_tab(&mut self, tab: ActiveTab, direction: f32, w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            if tab == ActiveTab::All { self.filter_open = !self.filter_open; cx.notify(); }
+            return;
         }
+        self.tab_slide_dir = direction;
+        self.filter_open = false;
+        if tab == ActiveTab::Snippets && self.search_open { self.toggle_search_bar(w, cx); }
+        if self.active_tab == ActiveTab::Accounts { self.pause_accounts_session(w, cx); }
+        self.cancel_feed_job();
+        self.active_tab = tab;
+        self.media_filter = None;
+        self.selected_idx = 0;
+        self.expanded = None;
+        self.view_gen = self.view_gen.wrapping_add(1);
+        match tab {
+            ActiveTab::Accounts => self.enter_accounts_session(w, cx),
+            ActiveTab::Snippets => self.refresh_snippets(),
+            _ => self.ensure_feed(cx),
+        }
+        cx.notify();
     }
 
     fn render_segmented_tabs(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1148,12 +1229,12 @@ impl ClipboardPopup {
         let target_left = px(TAB_TRACK_INSET + active_ix as f32 * tab_w + (tab_w - 27.) * 0.5);
         let indicator = div().absolute().bottom(px(0.)).w(px(27.)).h(px(2.5)).rounded_full().bg(theme.accent);
         let indicator = if cx.reduce_motion() { indicator.left(target_left).into_any_element() } else {
-            indicator.with_spring("tab-indicator-spring", SpringAnimation::new(SpringConfig::new(900., 56., 1.)).to(target_left).with_epsilon(0.2), |el, l| el.left(l)).into_any_element()
+            indicator.with_spring("tab-indicator-spring", SpringAnimation::new(SpringConfig::new(500., 32., 1.)).to(target_left).with_epsilon(0.25), |el, l| el.left(l)).into_any_element()
         };
         div().px(px(12.)).pt(px(4.)).pb(px(11.)).child(
             ui::row(0.).relative().w_full().h(px(31.)).border_b_1().border_color(theme.border_strong).px(px(TAB_TRACK_INSET))
                 .child(indicator)
-                .children(tabs.into_iter().map(|tab| {
+                .children(tabs.into_iter().enumerate().map(|(tab_ix, tab)| {
                     let active = self.active_tab == tab;
                     div().id(tab.static_id()).w(px(tab_w)).h(px(26.)).rounded(px(7.5)).cursor_pointer()
                         .flex().items_center().justify_center().text_size(px(12.5))
@@ -1161,18 +1242,7 @@ impl ClipboardPopup {
                         .text_color(if active { theme.accent } else { theme.text_muted })
                         .hover(move |s| if active { s } else { s.text_color(theme.text_secondary) })
                         .on_click(cx.listener(move |t, _, w, cx| {
-                            if t.active_tab == tab && tab == ActiveTab::All { t.filter_open = !t.filter_open; cx.notify(); }
-                            else if t.active_tab != tab {
-                                let was_acc = t.active_tab == ActiveTab::Accounts;
-                                t.filter_open = false;
-                                if tab == ActiveTab::Snippets && t.search_open { t.toggle_search_bar(w, cx); }
-                                if was_acc && tab != ActiveTab::Accounts { t.leave_accounts_session(w, cx); }
-                                t.active_tab = tab; t.media_filter = None; t.selected_idx = 0; t.expanded = None;
-                                t.view_gen = t.view_gen.wrapping_add(1);
-                                if tab == ActiveTab::Accounts { t.enter_accounts_session(w, cx); }
-                                else { t.refresh_list_with_cx(cx); if tab == ActiveTab::Snippets { t.refresh_snippets(); } }
-                                cx.notify();
-                            }
+                            t.switch_tab(tab, if tab_ix >= active_ix { 1. } else { -1. }, w, cx);
                         }))
                         .child(tab.label())
                         .when(tab == ActiveTab::All, |v| {
@@ -1183,12 +1253,9 @@ impl ClipboardPopup {
                                     .bg(if on { theme.amber_soft } else if self.filter_open { theme.accent_soft } else { theme.pill_active })
                                     .on_click(cx.listener(|t, _, w, cx| {
                                         cx.stop_propagation();
-                                        if t.active_tab == ActiveTab::Accounts { t.leave_accounts_session(w, cx); }
-                                        if t.active_tab != ActiveTab::All {
-                                            t.active_tab = ActiveTab::All; t.media_filter = None; t.selected_idx = 0; t.expanded = None;
-                                            t.filter_open = true; t.view_gen = t.view_gen.wrapping_add(1); t.refresh_list_with_cx(cx);
-                                        } else { t.filter_open = !t.filter_open; }
-                                        cx.notify();
+                                        let was_all = t.active_tab == ActiveTab::All;
+                                        t.switch_tab(ActiveTab::All, -1., w, cx);
+                                        if !was_all { t.filter_open = true; }
                                     }))
                                     .child(ui::ico(if on { "icons/filter-on.svg" } else { "icons/filter.svg" }, 10.5, fg))
                                     .child(ui::txt(if on { "已过滤" } else { "过滤" }, 10., if on { theme.amber } else if active || self.filter_open { theme.accent } else { theme.text_secondary })))
@@ -1278,7 +1345,9 @@ impl ClipboardPopup {
         let has_img_prev = item.kind == ItemKind::Image || is_img_file;
         let vw = window.viewport_size().width.as_f32();
         let (compact, preferred) = (vw < 400., image_card_height(vw));
-        let img_h = self.selection_frame.map_or(preferred, |f| f.thumbnail_height(window.scale_factor(), preferred));
+        let select = self.folds.selection.amount();
+        let compact_h = self.selection_frame.map_or(preferred, |f| f.thumbnail_height(window.scale_factor(), preferred));
+        let img_h = preferred + (compact_h - preferred) * select;
         let img_num = (has_img_prev && self.active_tab == ActiveTab::All).then(|| self.image_rows.binary_search(&ix).ok().map(|i| i + 1)).flatten();
         let copy_ts = self.time_labels.entry((item.last_used_at, has_img_prev)).or_insert_with(|| format_copy_timestamp(item.last_used_at, has_img_prev).into()).clone();
         let file_mtimes = if item.kind == ItemKind::Files { self.resolve_file_mtimes(&item, cx) } else { Vec::new() };
@@ -1317,9 +1386,9 @@ impl ClipboardPopup {
                     (None, false) => "图片文件".into(),
                 };
                 let (fname, snap, fmtime) = (file.file_name.clone(), file.snapshotted, file_mtimes.first().copied().flatten());
-                ui::col_full(5.).when(self.multi_select, |el| el.h(px(img_h + 2.)))
-                    .child(ui::surface(theme.image_canvas, theme.image_outline, 8.).w_full()
-                        .when(self.multi_select, |el| el.flex_1().min_h_0()).when(!self.multi_select, |el| el.h(px(img_h - 6.)))
+                let details_h = if fmtime.is_some() { 46. } else { 28. };
+                ui::col_full(5.).h(px(img_h - 6. + details_h + (8. - details_h) * select))
+                    .child(ui::surface(theme.image_canvas, theme.image_outline, 8.).w_full().flex_1().min_h_0()
                         .relative().overflow_hidden().flex().items_center().justify_center()
                         .child(if let Some(a) = img_arc { img(a).opacity(self.thumbnail_opacity(item.id, window, cx)).size_full().object_fit(ObjectFit::Contain).into_any_element() }
                             else if self.image_failed.contains(&item.id) { ui::txt("源文件已移除或暂不支持预览", 11.5, theme.text_muted).into_any_element() }
@@ -1372,8 +1441,8 @@ impl ClipboardPopup {
             },
         };
 
-        let actions_drawer: Option<AnyElement> = is_actions_open.then(|| {
-            let (dgen, is_files) = (self.drawer_gen, item.kind == ItemKind::Files);
+        let actions_drawer = self.folds.actions.get(&item_id).map(motion::Fold::amount).map(|p| {
+            let is_files = item.kind == ItemKind::Files;
             let full_txt = if auth { String::new() } else { self.load_full_text_cached(&item) };
             let file_cnt = item.meta.bulk_count.max(item.file_entries.len()).max(1);
             let transforms = if auth { Vec::new() } else { suggested_transforms_for(item.kind, &item.meta, has_html) };
@@ -1430,8 +1499,9 @@ impl ClipboardPopup {
                                     t.refresh_stats_async(cx); t.set_toast("已通过 DPAPI+ChaCha20 加密存入保险箱", false, cx);
                                 }
                             }))))));
-            if cx.reduce_motion() { drawer.mt(px(5.)).into_any_element() }
-            else { drawer.with_animation(("act-anim", dgen), Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()), |el, d| el.mt(px(2. + d * 3.)).opacity(d)).into_any_element() }
+            div().w_full().overflow_hidden().child(drawer)
+                .when(p < 1., |el| el.max_h(px(p * 260.)))
+                .mt(px(p * 11.5 - 6.5)).opacity(p.min(1.)).into_any_element()
         });
 
         let match_reason_row: Option<AnyElement> = if self.search_open && !self.search_query.trim().is_empty() && !item.is_encrypted && !auth {
@@ -1460,17 +1530,20 @@ impl ClipboardPopup {
                 .child(ui::col_full(6.5).flex_1().min_w_0().px(px(11.)).py(px(9.5))
                     .child(ui::row_between(6.)
                         .child(ui::row(5.5).min_w_0().overflow_hidden().text_size(px(10.5)).text_color(theme.text_muted)
-                            .when(self.multi_select, |el| {
-                                let cb = div().size(px(18.)).rounded(px(5.5)).border_1().border_color(if multi_pos.is_some() { theme.accent } else { theme.border_strong })
+                            .when(self.folds.selection.mounted(), |el| {
+                                let cb = div().flex_shrink_0().size(px(18.)).rounded(px(5.5)).border_1().border_color(if multi_pos.is_some() { theme.accent } else { theme.border_strong })
                                     .flex().items_center().justify_center().font_family("Consolas").text_size(px(10.5)).font_weight(FontWeight::BOLD)
                                     .text_color(theme.text_on_accent).when_some(multi_pos, |b, p| b.child(format!("{}", p + 1)));
-                                el.child(if cx.reduce_motion() {
+                                let cb_inner = if cx.reduce_motion() {
                                     cb.bg(if multi_pos.is_some() { theme.accent } else { theme.panel_bg }).into_any_element()
                                 } else {
                                     cb.with_spring(("check-fill", item_id as u64),
-                                        SpringAnimation::new(SpringConfig::new(1500., 70., 1.)).to(AnimationPhase(if multi_pos.is_some() { 1. } else { 0. })).with_epsilon(0.01),
+                                        SpringAnimation::new(SpringConfig::new(520., 32., 1.)).to(AnimationPhase(if multi_pos.is_some() { 1. } else { 0. })).with_epsilon(0.01),
                                         move |b, p| b.bg(theme.panel_bg.blend(theme.accent.opacity(p.0.clamp(0., 1.))))).into_any_element()
-                                })
+                                };
+                                el.child(div().flex().flex_shrink_0().items_center().overflow_hidden()
+                                    .w(px(18. * select)).ml(px(5.5 * (select - 1.)))
+                                    .opacity(select.min(1.)).child(cb_inner))
                             })
                             .child(div().size(px(21.)).rounded(px(6.)).bg(wash).flex().items_center().justify_center().child(ui::ico(glyph, 13., tint)))
                             .child(ui::txt_w(compact_excerpt(&short_app_name(app), if has_img_prev { 9 } else { 14 }), 11.5, FontWeight::SEMIBOLD, theme.text_secondary).min_w_0().truncate())
@@ -1493,8 +1566,9 @@ impl ClipboardPopup {
                             .child(ui::icon_btn(("more", item_id as u64), 22., "icons/more.svg", 13., if is_actions_open { theme.text_primary } else { theme.text_muted }, theme.pill_active)
                                 .bg(if is_actions_open { theme.pill_active } else { rgba(0) })
                                 .on_click(cx.listener(move |t, _, _, cx| {
-                                    cx.stop_propagation(); t.selected_idx = ix; t.drawer_gen = t.drawer_gen.wrapping_add(1);
-                                    t.expanded = if is_actions_open { None } else { Some(CardExpansion::Actions(item_id)) }; cx.notify();
+                                    cx.stop_propagation(); t.selected_idx = ix;
+                                    t.expanded = (!is_actions_open).then_some(CardExpansion::Actions(item_id));
+                                    cx.notify();
                                 })))
                             .child(ui::icon_btn(("del", item_id as u64), 22., "icons/trash.svg", 11.5, theme.text_muted, theme.danger_soft)
                                 .on_click(cx.listener(move |t, _, _, cx| {
@@ -1510,7 +1584,8 @@ impl ClipboardPopup {
     fn render_feed_view(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let ql_banner = (self.active_tab == ActiveTab::All).then(|| self.render_quick_login_banner(theme, cx)).flatten();
         if self.items.is_empty() {
-            let empty_msg = if self.active_tab == ActiveTab::Vault { "保险箱为空 · 点击下方加密保存当前剪贴板" }
+            let empty_msg = if self.search_busy { "正在加载…" }
+                else if self.active_tab == ActiveTab::Vault { "保险箱为空 · 点击下方加密保存当前剪贴板" }
                 else if self.active_tab == ActiveTab::All && self.feed_filter.active() { "当前没有匹配项，点「全部」调整过滤条件" }
                 else if self.search_open { "没有匹配的剪贴板历史" }
                 else if matches!(self.active_tab, ActiveTab::Media | ActiveTab::Shortcut(_)) { "这个分类暂时没有记录" }
@@ -1664,11 +1739,12 @@ impl ClipboardPopup {
     fn render_feedback(&self, theme: Theme, reduce_motion: bool) -> Option<impl IntoElement> {
         let (msg, warn, _) = self.toast.as_ref().filter(|(_, _, until)| Instant::now() < *until)?;
         let chip = ui::row(6.).min_w_0().px(px(10.)).py(px(6.)).rounded(px(9.)).bg(theme.panel_bg).border_1().border_color(theme.border_strong)
-            .shadow(theme.card_shadows(false))
             .child(ui::ico(if *warn { "icons/alert.svg" } else { "icons/check.svg" }, 13., if *warn { theme.amber } else { theme.emerald }).flex_shrink_0())
             .child(ui::txt(msg.clone(), 11., theme.text_primary).min_w_0().line_height(px(16.)));
         let inner = if reduce_motion { chip.into_any_element() } else {
-            chip.with_animation(("toast-anim", self.toast_gen), Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()), |el, d| el.mt(px((1. - d) * -8.)).opacity(d)).into_any_element()
+            chip.with_spring(("toast-anim", self.toast_gen),
+                SpringAnimation::new(SpringConfig::new(460., 30., 1.)).to(AnimationPhase(1.)).from(AnimationPhase(0.)).with_epsilon(0.004),
+                |el, p| el.mt(px((1. - p.0) * -12.)).opacity(p.0.clamp(0., 1.))).into_any_element()
         };
         Some(div().absolute().top(px(48.)).left(px(12.)).right(px(12.)).flex().justify_center().child(inner))
     }
@@ -1677,9 +1753,10 @@ impl ClipboardPopup {
 impl Render for ClipboardPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reconcile_focus_mode(window, cx);
+        self.advance_folds(window, cx.reduce_motion());
         let (theme, reduce) = (self.theme, cx.reduce_motion());
         if self.visible && self.long_page.is_some() { return self.render_long_image(window, theme, cx); }
-        let (open_gen, view_gen) = (self.open_gen, self.view_gen);
+        let (open_gen, view_gen, slide_dir) = (self.open_gen, self.view_gen, self.tab_slide_dir);
         let minute = chrono::Utc::now().timestamp().div_euclid(60);
         if minute != self.label_minute || self.time_labels.len() > 512 { self.time_labels.clear(); self.label_minute = minute; }
         let width = window.viewport_size().width.as_f32();
@@ -1691,19 +1768,29 @@ impl Render for ClipboardPopup {
             else { self.render_feed_view(theme, cx) };
         let body_wrap = div().flex_1().w_full().flex().flex_col().overflow_hidden().child(body);
         let animated_body = if reduce { body_wrap.into_any_element() } else {
-            body_wrap.with_animation(("view-glide", view_gen), Animation::new(Duration::from_millis(115)).with_easing(ease_out_quint()), |el, d| el.opacity(0.74 + 0.26 * d)).into_any_element()
+            body_wrap.with_spring(("tab-body", view_gen),
+                SpringAnimation::new(SpringConfig::new(480., 36., 1.)).to(AnimationPhase(1.)).from(AnimationPhase(0.)).with_epsilon(0.004),
+                move |el, p| el.ml(px(slide_dir * (1. - p.0) * 16.))).into_any_element()
         };
+        let show_filter_bar = !self.settings_open && self.preview_image.is_none() && self.folds.filter.mounted();
+        let filter_el = show_filter_bar.then(|| {
+            let p = self.folds.filter.amount();
+            div().w_full().overflow_hidden().flex_shrink_0().child(self.render_feed_filter(theme, cx))
+                .h(px(p * 34.)).opacity(p.min(1.))
+        });
         let inner = div().size_full().flex().flex_col().overflow_hidden()
             .child(self.render_top_bar(theme, cx))
             .when(self.preview_image.is_none(), |el| el.child(self.render_spring_search_bar(window, theme, cx)))
             .when(!self.settings_open && self.preview_image.is_none(), |el| el.child(self.render_segmented_tabs(width, theme, cx)))
-            .when(!self.settings_open && self.preview_image.is_none() && self.active_tab == ActiveTab::All && self.filter_open, |el| el.child(self.render_feed_filter(theme, cx)))
+            .when_some(filter_el, |el, f| el.child(f))
             .when(!self.settings_open && self.preview_image.is_none() && self.active_tab == ActiveTab::Media && !self.menu.filters.is_empty(), |el| el.child(self.render_media_filters(width, theme, cx)))
             .child(animated_body)
             .when(self.preview_image.is_none(), |el| el.child(self.render_selection_slot(width, window, theme, cx)))
             .when_some(self.render_sequential_paste_bar(theme, cx), |el, b| el.child(b));
         let inner = if reduce { inner.into_any_element() } else {
-            inner.with_animation(("popup-open", open_gen), Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()), |el, d| el.mt(px((1. - d) * 6.)).opacity(0.78 + 0.22 * d)).into_any_element()
+            inner.with_spring(("popup-open", open_gen),
+                SpringAnimation::new(SpringConfig::new(440., 32., 1.)).to(AnimationPhase(1.)).from(AnimationPhase(0.)).with_epsilon(0.004),
+                |el, p| el.mt(px((1. - p.0) * 10.)).opacity(0.55 + 0.45 * p.0.clamp(0., 1.))).into_any_element()
         };
 
         let panel = ui::surface(theme.window_bg, theme.border_strong, 14.)
@@ -1725,7 +1812,7 @@ impl Render for ClipboardPopup {
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|t, _, w, cx| { t.sweep_tick(w, cx); t.end_sweep(cx); if t.finish_window_drag(cx) { cx.stop_propagation(); } }))
             .on_scroll(cx.listener(|t, _, _, _| t.ctrl_tap_armed = false))
-            .on_action(cx.listener(|t, _: &ToggleOnCtrlTap, _, cx| { if std::mem::take(&mut t.ctrl_tap_armed) && t.sweep.is_none() && t.can_toggle_on_ctrl() { t.toggle_multi_select_mode(cx); } }))
+            .on_action(cx.listener(|t, _: &ToggleOnCtrlTap, w, cx| { if std::mem::take(&mut t.ctrl_tap_armed) && t.sweep.is_none() && t.can_toggle_on_ctrl() { t.toggle_multi_select_mode(w, cx); } }))
             .on_action(cx.listener(Self::delete_selected)).on_action(cx.listener(Self::on_toggle_search))
             .on_action(cx.listener(Self::on_toggle_window_pin)).on_action(cx.listener(Self::dismiss_popup))
             .on_action(cx.listener(|t, _: &QuickSlot1, w, cx| t.trigger_quick_slot(1, w, cx)))

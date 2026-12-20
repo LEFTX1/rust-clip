@@ -12,11 +12,10 @@ pub(super) fn week_button(
         else { "标记已达周限，暂无重置时间，7 天后自动解除" };
     let (bg, hover, fg, hfg) = if undo { (t.accent_soft, t.accent, t.accent, t.text_on_accent) }
         else { (t.panel_bg, t.amber_soft, t.text_secondary, t.amber) };
-    ui::btn(
-        SharedString::from(format!("week-{}-{plugin}-{email}", if undo { "undo" } else { "mark" })),
-        if undo { 21. } else { 17. }, 6., bg, hover, rgba(0x00000000), fg,
+    ui::role_btn(
+        SharedString::from(format!("week-{}-{plugin}-{email}", if undo { "undo" } else { "mark" })), hint,
     )
-    .role(gpui::Role::Button).aria_label(hint).tooltip(tooltip(hint, t))
+    .h(px(if undo { 21. } else { 17. })).px(px(6.)).bg(bg).text_color(fg).tooltip(tooltip(hint, t))
     .flex_shrink_0().rounded(px(5.)).text_size(px(10.)).font_weight(gpui::FontWeight::MEDIUM)
     .hover(move |s| s.bg(hover).text_color(hfg))
     .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.change_week_limit(&plugin, &email, reset, !undo, cx); }))
