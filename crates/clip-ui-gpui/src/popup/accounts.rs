@@ -16,6 +16,32 @@ const PASTE_SEPS: &[(&str, &str)] = &[
 const AGENT_PRESETS: &[&str] = &["Codex", "Antigravity", "Claude", "Cursor", "OpenRouter"];
 const QUICK_LOGIN_TTL_SECS: u64 = 180;
 
+fn editor_2fa(entry: Option<&AccountEntry>) -> (&str, bool) {
+    match entry {
+        Some(e) if !e.second.trim().is_empty() => (&e.second, false),
+        _ => ("", true),
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn edit_shows_saved_secret_and_new_or_empty_entries_start_masked() {
+        let mut entry = AccountEntry::new("Codex".into(), "demo".into(), String::new(),
+            "JBSWY3DPEHPK3PXP".into(), "Codex".into(), String::new());
+        let (value, masked) = editor_2fa(Some(&entry));
+        assert!(!masked);
+        assert_eq!(value, entry.second);
+        assert!(compute_totp_now(value).is_some());
+        assert_eq!(clip_core::accounts::normalize_2fa_secret(value), entry.second);
+        assert_eq!(editor_2fa(None), ("", true));
+        entry.second.clear();
+        assert_eq!(editor_2fa(Some(&entry)), ("", true));
+    }
+}
+
 fn quota_plugin_for_entry(e: &AccountEntry) -> Option<&'static str> {
     if entry_belongs_to_provider(e, "Codex") { Some("codex") }
     else if entry_belongs_to_provider(e, "Antigravity") { Some("antigravity") }
@@ -292,7 +318,8 @@ impl ClipboardPopup {
                     if now / 60_000 != last_min { last_min = now / 60_000; dirty = true; }
                     let top = v.accounts.list_state.logical_scroll_top().item_ix;
                     let vis_2fa = v.accounts.vault.as_ref().is_some_and(|vt| v.accounts.quota.visible_range_has_2fa(top, 8, &vt.items));
-                    if dirty || vis_2fa || v.accounts.quota.reset_loading || v.accounts.quota.any_probe_running() { cx.notify(); }
+                    let editing_2fa = matches!(v.accounts.page, AccountsPage::Edit { .. }) && !v.accounts.totp_input.read(cx).is_empty();
+                    if dirty || vis_2fa || editing_2fa || v.accounts.quota.reset_loading || v.accounts.quota.any_probe_running() { cx.notify(); }
                     true
                 }).unwrap_or(false);
                 if !keep { break; }
@@ -611,7 +638,9 @@ impl ClipboardPopup {
                 if is_done && !v.accounts.auto_login_notified_done {
                     v.accounts.auto_login_notified_done = true;
                     v.accounts.auto_login_done_at = Some(Instant::now());
-                    v.set_toast("登录完成，已唤起 ChatGPT Desktop", false, cx);
+                    if let Some(done) = &v.accounts.auto_login_status {
+                        v.set_toast(done.message.clone(), done.error.is_some(), cx);
+                    }
                 } else if is_done && v.accounts.auto_login_done_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(6)) {
                     v.accounts.auto_login = None;
                     v.accounts.auto_login_status = None;
@@ -638,6 +667,7 @@ impl ClipboardPopup {
         use clip_core::AutoLoginStage as S;
         let (border, fg, soft_bg) = match status.stage {
             S::PausedHumanCheck | S::PausedConsent => (theme.amber, theme.amber, theme.amber_soft),
+            S::Done if status.error.is_some() => (theme.amber, theme.amber, theme.amber_soft),
             S::Done => (theme.emerald, theme.emerald, theme.emerald_soft),
             S::Failed => (theme.danger, theme.danger, theme.danger_soft),
             S::Cancelled => (theme.border_strong, theme.text_muted, theme.card_bg),
@@ -810,11 +840,17 @@ impl ClipboardPopup {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn populate_editor(&mut self, site: String, user: String, provider: String, alias: String, extra_link: String, editing_id: Option<String>, focus_pass: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn populate_editor(&mut self, site: String, user: String, provider: String, alias: String, entry: Option<&AccountEntry>, focus_pass: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let editing_id = entry.map(|e| e.id.clone());
+        let extra_link = entry.map(|e| e.extra_link.clone()).unwrap_or_default();
         self.accounts.site_input.update(cx, |i, cx| i.set_text(site, window, cx));
         self.accounts.user_input.update(cx, |i, cx| i.set_text(user, window, cx));
         self.accounts.pass_input.update(cx, |i, cx| { i.clear(window, cx); i.set_masked(true, cx); });
-        self.accounts.totp_input.update(cx, |i, cx| { i.clear(window, cx); i.set_masked(true, cx); });
+        self.accounts.totp_input.update(cx, |i, cx| {
+            let (secret, masked) = editor_2fa(entry);
+            i.set_masked(masked, cx);
+            i.set_text(secret, window, cx);
+        });
         self.accounts.extra_link_input.update(cx, |i, cx| i.set_text(extra_link, window, cx));
         self.accounts.provider_input.update(cx, |i, cx| i.set_text(provider, window, cx));
         self.accounts.alias_input.update(cx, |i, cx| i.set_text(alias, window, cx));
@@ -825,13 +861,13 @@ impl ClipboardPopup {
     }
 
     pub(super) fn open_account_editor_prefilled(&mut self, site: String, user: String, provider: String, alias: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.populate_editor(site, user, provider, alias, String::new(), None, true, window, cx);
+        self.populate_editor(site, user, provider, alias, None, true, window, cx);
     }
 
     pub(super) fn open_account_editor(&mut self, entry: Option<&AccountEntry>, window: &mut Window, cx: &mut Context<Self>) {
         match entry {
-            Some(e) => self.populate_editor(e.site.clone(), e.user.clone(), e.provider.clone(), e.alias.clone(), e.extra_link.clone(), Some(e.id.clone()), false, window, cx),
-            None => self.populate_editor("Codex".into(), String::new(), "Codex".into(), String::new(), String::new(), None, false, window, cx),
+            Some(e) => self.populate_editor(e.site.clone(), e.user.clone(), e.provider.clone(), e.alias.clone(), Some(e), false, window, cx),
+            None => self.populate_editor("Codex".into(), String::new(), "Codex".into(), String::new(), None, false, window, cx),
         }
     }
 
@@ -1108,7 +1144,7 @@ impl ClipboardPopup {
             .child(ui::txt("账号 / 邮箱", 11., theme.text_secondary)).child(fb("acc-fb-user", self.accounts.user_input.clone(), cx))
             .child(sl(if is_edit { "密码（留空表示保留原密码）" } else { "密码" }, "acc-ed-eye-p", pass_m, true, cx))
             .child(fb("acc-fb-pass", self.accounts.pass_input.clone(), cx))
-            .child(sl("2FA 密钥 / otpauth:// / 2fa.live（选填）", "acc-ed-eye-2fa", totp_m, false, cx))
+            .child(sl(if is_edit { "2FA 密钥（留空保留原值）" } else { "2FA 密钥 / otpauth:// / 2fa.live（选填）" }, "acc-ed-eye-2fa", totp_m, false, cx))
             .child(fb("acc-fb-2fa", self.accounts.totp_input.clone(), cx))
             .when_some(live_totp, |el, t| el.child(ui::notice(theme.emerald_soft, rgba(0x00000000), theme.emerald,
                 format!("✓ 有效 2FA 密钥 · 实时码 {} ({}s)", t.formatted(), t.remaining_secs)).font_family("Consolas").text_size(px(11.))))

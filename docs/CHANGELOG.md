@@ -13,6 +13,12 @@ All notable changes to **RustClip** are documented in this file.
 - **Check-for-Updates, Cloud Pull Self-Update & GitHub Release Workflow**: Added `clip-core/src/updater.rs`, `clip-ui-gpui/src/popup/updater.rs`, CLI commands (`rust-clip update check [--cached]` and `rust-clip update apply [--force] [--no-relaunch]`), and `.github/workflows/release.yml` (`rust-clip-windows-x86_64.exe`/`.zip` + `SHA256SUMS.txt`). Enforces strict `LEFTX1/rust-clip` HTTPS & redirect allowlists, mandatory pure-Rust FIPS 180-4 SHA-256 verification when `SHA256SUMS.txt` exists, PE `MZ` validation, atomic `.old` swap + startup cleanup, and safe git/source-zip rebuilds while strictly preserving `%LOCALAPPDATA%\rust-clip` data.
 - **Quota & Account Vault Visual Showcase**: Added isolated synthetic `quota_preview` example and Dark/Light screenshots (`docs/assets/preview-quota-dark.png`, `docs/assets/preview-quota-light.png`) in `README.md`.
 
+## [0.1.1] - 2026-12-21
+
+- 切号时单独打开无痕登录窗口。遇到「打开 ChatGPT」提示时，请在浏览器中自行确认。程序会等待处理结果，再检查原登录页是否关闭。
+- 若无法确认关闭，程序会提示手动检查。多标签页只发送一次关闭快捷键，避免误关其他页面。
+- 编辑已有账号时默认显示已保存的 2FA 密钥及动态验证码。共享屏幕前请先隐藏密钥。复制和剪切密钥会使用剪贴板隐私标记。
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

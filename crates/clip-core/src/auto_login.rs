@@ -11,7 +11,7 @@ use crate::engine::{CoreError, Result};
 use crate::quota_plugins::now_epoch_ms;
 use clip_win32::auto_login::{
     BrowserKind, CodexDesktopAction, CodexDesktopProbe, CodexDesktopState, LoginInputKind,
-    LoginPageState, LoginProbe, close_login_page, close_newly_opened_login_browsers,
+    LoginCleanup, LoginPageState, LoginProbe, cleanup_completed_page, close_newly_opened_login_browsers,
     find_inprivate_browser, focus_chatgpt_desktop, focus_login_browser, focus_login_input,
     is_browser_window_alive, is_chatgpt_desktop_foreground, is_login_window_completed,
     launch_inprivate_browser, perform_codex_desktop_action_with_attempt, probe_codex_desktop,
@@ -173,7 +173,7 @@ trait LoginDriver: Send + Sync {
     fn submit_with_mode(&self, kind: LoginInputKind, target_pid: Option<u32>, hwnd_raw: isize, prefer_enter: bool) -> clip_win32::Result<()>;
     fn is_desktop_foreground(&self) -> bool;
     fn is_login_window_completed(&self, hwnd_raw: isize) -> bool;
-    fn close_login_page(&self, hwnd_raw: isize) -> bool;
+    fn cleanup_page(&self, hwnd_raw: isize, request: bool) -> LoginCleanup;
     fn post_complete_delay_ms(&self) -> u64;
     fn focus_desktop(&self, launch_fallback: bool) -> bool;
     fn totp_now(&self, secret: &str) -> Option<TotpCode>;
@@ -261,8 +261,8 @@ impl LoginDriver for LiveLoginDriver {
         is_login_window_completed(hwnd_raw)
     }
 
-    fn close_login_page(&self, hwnd_raw: isize) -> bool {
-        close_login_page(hwnd_raw)
+    fn cleanup_page(&self, hwnd_raw: isize, request: bool) -> LoginCleanup {
+        cleanup_completed_page(hwnd_raw, request)
     }
 
     fn post_complete_delay_ms(&self) -> u64 {
@@ -434,6 +434,48 @@ fn fill_and_maybe_submit(
     FillOutcome::Submitted
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CleanupResult { Closed, Unverified, AwaitingUser, Cancelled }
+
+fn wait_for_login_cleanup(
+    driver: &dyn LoginDriver, hwnd: isize, cancel: &AtomicBool, status: &Mutex<AutoLoginStatus>, step: u8,
+) -> CleanupResult {
+    let mut window_requests = 0;
+    let mut tab_request = None;
+    let mut next_request = driver.now_ms();
+    let mut remaining_checks = 12;
+    let deadline = driver.now_ms() + 60_000;
+    loop {
+        if cancel.load(Ordering::Acquire) { return CleanupResult::Cancelled; }
+        let request = tab_request.is_none() && window_requests < 3 && driver.now_ms() >= next_request;
+        let state = driver.cleanup_page(hwnd, request);
+        match state {
+            LoginCleanup::Gone => return CleanupResult::Closed,
+            LoginCleanup::OtherPage(tabs) => return if tab_request.is_some_and(|before| tabs < before) {
+                CleanupResult::Closed
+            } else { CleanupResult::Unverified },
+            LoginCleanup::Prompt => {
+                set_status(status, true, AutoLoginStage::PausedConsent, step,
+                    "请在浏览器确认是否打开 ChatGPT，处理后将继续关闭登录页", None);
+                if driver.now_ms() >= deadline { return CleanupResult::AwaitingUser; }
+                sleep_cancellable(driver, cancel, 400);
+                continue;
+            }
+            LoginCleanup::WindowRequested => {
+                window_requests += 1;
+                next_request = driver.now_ms() + 900;
+            }
+            // Ctrl+W is never repeated: a second keystroke could close a different tab.
+            LoginCleanup::TabRequested(tabs) => tab_request = Some(tabs),
+            LoginCleanup::Ready | LoginCleanup::Unavailable => {}
+        }
+        remaining_checks -= 1;
+        if remaining_checks == 0 || driver.now_ms() >= deadline { return CleanupResult::Unverified; }
+        set_status(status, true, AutoLoginStage::SwitchingToDesktop, step, "正在确认登录页已关闭…", None);
+        sleep_cancellable(driver, cancel, 300);
+    }
+}
+
 fn finish_login(
     driver: &dyn LoginDriver,
     cancel: &AtomicBool,
@@ -445,18 +487,27 @@ fn finish_login(
     if let Some(mut c) = pending_otp_code.take() { zero_string(&mut c); }
     set_status(
         status, true, AutoLoginStage::SwitchingToDesktop, total_steps,
-        "登录完成，正在关闭登录页并唤起 ChatGPT Desktop…", None,
+        "已检测到登录回调，正在检查浏览器窗口…", None,
     );
     sleep_cancellable(driver, cancel, driver.post_complete_delay_ms());
-    if cancel.load(Ordering::Acquire) {
+    let result = browser_hwnd.map_or(CleanupResult::Unverified, |hwnd|
+        wait_for_login_cleanup(driver, hwnd, cancel, status, total_steps));
+    if cancel.load(Ordering::Acquire) || result == CleanupResult::Cancelled {
         set_status(status, false, AutoLoginStage::Cancelled, current_step(status), "已停止自动切号", None);
         return;
     }
-    if let Some(hwnd) = browser_hwnd {
-        let _ = driver.close_login_page(hwnd);
+    if result == CleanupResult::AwaitingUser {
+        set_status(status, false, AutoLoginStage::Failed, total_steps,
+            "浏览器仍在等待确认，请手动处理「打开 ChatGPT」并关闭登录页", Some("handoff_pending".into()));
+        return;
     }
-    let _ = driver.focus_desktop(true);
-    set_status(status, false, AutoLoginStage::Done, total_steps, "登录完成，已关闭登录页并唤起 ChatGPT Desktop", None);
+    let focused = driver.focus_desktop(true);
+    let (message, warning) = match (result == CleanupResult::Closed, focused) {
+        (true, true) => ("已关闭登录页并唤起 ChatGPT Desktop", None),
+        (true, false) => ("已关闭登录页，请手动切回 ChatGPT Desktop", Some("focus_failed")),
+        (false, _) => ("已收到登录回调，未确认登录页关闭，请手动检查无痕窗口", Some("close_unverified")),
+    };
+    set_status(status, false, AutoLoginStage::Done, total_steps, message, warning.map(String::from));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,12 +591,40 @@ fn run_auto_login_loop(
         }
 
         let probe = driver.probe(Some(target_pid));
-        if probe.hwnd_raw != 0 && probe.browser.is_some() {
+        // A protocol prompt or an unrelated foreground browser must not replace our target.
+        if probe.hwnd_raw != 0 && probe.browser.is_some() && !saw_auth_page
+            && !matches!(probe.state, LoginPageState::NotBrowser | LoginPageState::Loading |
+                LoginPageState::Unknown | LoginPageState::OtherHost { .. })
+            && (browser_hwnd.is_none() || !matches!(probe.state, LoginPageState::Completed { .. }))
+        {
             browser_hwnd = Some(probe.hwnd_raw);
         }
 
+        // Chromium can expose the protocol dialog as a separate foreground window,
+        // or hide the address bar until the user answers it. Inspect the original HWND.
+        if saw_auth_page && matches!(probe.state, LoginPageState::NotBrowser | LoginPageState::Loading | LoginPageState::Unknown)
+            && let Some(hwnd) = browser_hwnd
+            && !pre_inprivate_hwnds.contains(&hwnd)
+        {
+            if driver.is_desktop_foreground() && driver.is_login_window_completed(hwnd) {
+                finish_login(driver, cancel, status, &mut pending_otp_code, Some(hwnd), total_steps);
+                return;
+            }
+            if driver.cleanup_page(hwnd, false) == LoginCleanup::Prompt {
+                set_status(status, true, AutoLoginStage::PausedConsent, current_step(status),
+                    "请在浏览器确认是否打开 ChatGPT，处理后将继续检查登录页", None);
+                sleep_cancellable(driver, cancel, POLL_INTERVAL_MS);
+                continue;
+            }
+        }
         match probe.state {
             LoginPageState::Completed { .. } => {
+                if browser_hwnd != Some(probe.hwnd_raw) || pre_inprivate_hwnds.contains(&probe.hwnd_raw) {
+                    set_status(status, true, AutoLoginStage::WaitingPage, current_step(status),
+                        "请切回本次打开的无痕登录窗口", None);
+                    sleep_cancellable(driver, cancel, POLL_INTERVAL_MS);
+                    continue;
+                }
                 finish_login(driver, cancel, status, &mut pending_otp_code, browser_hwnd, total_steps);
                 return;
             }
@@ -569,14 +648,6 @@ fn run_auto_login_loop(
                 );
             }
             LoginPageState::NotBrowser => {
-                if saw_auth_page
-                    && let Some(hwnd) = browser_hwnd
-                    && driver.is_desktop_foreground()
-                    && driver.is_login_window_completed(hwnd)
-                {
-                    finish_login(driver, cancel, status, &mut pending_otp_code, Some(hwnd), total_steps);
-                    return;
-                }
                 if !saw_auth_page
                     && now_ms.saturating_sub(started_ms) < FOCUS_LOGIN_WINDOW_MS
                     && last_focus_try_ms.is_none_or(|t| now_ms.saturating_sub(t) >= FOCUS_LOGIN_INTERVAL_MS)
@@ -1113,6 +1184,7 @@ mod tests {
         submits: Mutex<Vec<(LoginInputKind, bool)>>,
         events: Mutex<Vec<String>>,
         closed_hwnds: Mutex<Vec<isize>>,
+        cleanup_states: Mutex<VecDeque<LoginCleanup>>,
         desktop_calls: Mutex<usize>,
         desktop_foreground: AtomicBool,
         login_window_completed: AtomicBool,
@@ -1144,6 +1216,7 @@ mod tests {
                 submits: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
                 closed_hwnds: Mutex::new(Vec::new()),
+                cleanup_states: Mutex::new(VecDeque::new()),
                 desktop_calls: Mutex::new(0),
                 desktop_foreground: AtomicBool::new(false),
                 login_window_completed: AtomicBool::new(false),
@@ -1250,10 +1323,17 @@ mod tests {
         fn is_login_window_completed(&self, _hwnd_raw: isize) -> bool {
             self.login_window_completed.load(Ordering::Relaxed)
         }
-        fn close_login_page(&self, hwnd_raw: isize) -> bool {
-            self.closed_hwnds.lock().push(hwnd_raw);
-            self.events.lock().push(format!("close:{hwnd_raw}"));
-            true
+        fn cleanup_page(&self, hwnd_raw: isize, request: bool) -> LoginCleanup {
+            let state = self.cleanup_states.lock().pop_front().unwrap_or_else(|| {
+                if !self.closed_hwnds.lock().is_empty() { LoginCleanup::Gone }
+                else if request { LoginCleanup::WindowRequested } else { LoginCleanup::Ready }
+            });
+            if matches!(state, LoginCleanup::WindowRequested | LoginCleanup::TabRequested(_)) {
+                assert!(request);
+                self.closed_hwnds.lock().push(hwnd_raw);
+                self.events.lock().push(format!("close:{hwnd_raw}"));
+            }
+            state
         }
         fn post_complete_delay_ms(&self) -> u64 {
             0
@@ -1314,6 +1394,71 @@ mod tests {
             auto_submit: true,
             error: None,
         })
+    }
+
+    #[test]
+    fn handoff_prompt_then_ignored_window_message_retries_original_window() {
+        use LoginCleanup::*;
+        let d = FakeDriver::new(vec![
+            LoginPageState::Email { has_next: true }, LoginPageState::Loading,
+            LoginPageState::Completed { host: "chatgpt.com".into() },
+        ]);
+        d.cleanup_states.lock().extend([
+            Prompt, Prompt, Unavailable, WindowRequested, Ready, Ready, WindowRequested, Gone,
+        ]);
+        let status = init_status();
+        run_test_loop(base_req(), &d, &AtomicBool::new(false), &AtomicBool::new(true), &status);
+        assert_eq!(d.events.lock().as_slice(), &["close:42", "close:42", "focus_desktop"]);
+        assert!(status.lock().message.contains("已关闭登录页"));
+    }
+
+    #[test]
+    fn unanswered_handoff_never_closes_or_takes_focus() {
+        let d = FakeDriver::new(vec![]);
+        d.cleanup_states.lock().extend(std::iter::repeat_n(LoginCleanup::Prompt, 180));
+        let status = init_status();
+        finish_login(&d, &AtomicBool::new(false), &status, &mut None, Some(42), 3);
+        assert!(d.events.lock().is_empty());
+        assert_eq!(status.lock().error.as_deref(), Some("handoff_pending"));
+    }
+
+    #[test]
+    fn multi_tab_request_is_never_repeated_and_requires_evidence() {
+        use LoginCleanup::*;
+        for (tabs, verified) in [(2, true), (3, false)] {
+            let d = FakeDriver::new(vec![]);
+            d.cleanup_states.lock().extend([TabRequested(3), Ready, Ready, Ready, Ready, OtherPage(tabs)]);
+            let status = init_status();
+            finish_login(&d, &AtomicBool::new(false), &status, &mut None, Some(42), 3);
+            assert_eq!(d.closed_hwnds.lock().as_slice(), &[42]);
+            assert_eq!(status.lock().error.is_none(), verified);
+            assert_eq!(status.lock().message.contains("已关闭登录页"), verified);
+        }
+    }
+
+    #[test]
+    fn unverified_close_never_reports_success() {
+        use LoginCleanup::*;
+        for states in [vec![OtherPage(1)], vec![Unavailable; 12],
+            vec![WindowRequested, Ready, Ready, WindowRequested, Ready, Ready, WindowRequested, Ready, Ready, Ready, Ready, Ready]] {
+            let d = FakeDriver::new(vec![]);
+            let expected = states.iter().filter(|&&s| s == WindowRequested).count();
+            d.cleanup_states.lock().extend(states);
+            let status = init_status();
+            finish_login(&d, &AtomicBool::new(false), &status, &mut None, Some(42), 3);
+            assert_eq!(d.closed_hwnds.lock().len(), expected);
+            assert_eq!(status.lock().error.as_deref(), Some("close_unverified"));
+            assert!(!status.lock().message.contains("已关闭登录页"));
+        }
+    }
+
+    #[test]
+    fn pre_existing_browser_is_never_closed_on_callback() {
+        let d = FakeDriver::new(vec![LoginPageState::Completed { host: "chatgpt.com".into() }]);
+        let status = init_status();
+        run_auto_login_loop(base_req(), &d, 99, None, &[42], &AtomicBool::new(false), &AtomicBool::new(true), &status);
+        assert!(d.closed_hwnds.lock().is_empty());
+        assert_ne!(status.lock().stage, AutoLoginStage::Done);
     }
 
     #[test]
@@ -1522,7 +1667,7 @@ mod tests {
             }
             fn is_desktop_foreground(&self) -> bool { self.inner.is_desktop_foreground() }
             fn is_login_window_completed(&self, h: isize) -> bool { self.inner.is_login_window_completed(h) }
-            fn close_login_page(&self, h: isize) -> bool { self.inner.close_login_page(h) }
+            fn cleanup_page(&self, h: isize, request: bool) -> LoginCleanup { self.inner.cleanup_page(h, request) }
             fn post_complete_delay_ms(&self) -> u64 { 0 }
             fn focus_desktop(&self, l: bool) -> bool { self.inner.focus_desktop(l) }
             fn totp_now(&self, s: &str) -> Option<TotpCode> { self.inner.totp_now(s) }
@@ -1620,7 +1765,7 @@ mod tests {
             fn submit_with_mode(&self, k: LoginInputKind, p: Option<u32>, h: isize, e: bool) -> clip_win32::Result<()> { self.inner.submit_with_mode(k, p, h, e) }
             fn is_desktop_foreground(&self) -> bool { false }
             fn is_login_window_completed(&self, _h: isize) -> bool { false }
-            fn close_login_page(&self, h: isize) -> bool { self.inner.close_login_page(h) }
+            fn cleanup_page(&self, h: isize, request: bool) -> LoginCleanup { self.inner.cleanup_page(h, request) }
             fn post_complete_delay_ms(&self) -> u64 { 100 }
             fn focus_desktop(&self, l: bool) -> bool { self.inner.focus_desktop(l) }
             fn totp_now(&self, s: &str) -> Option<TotpCode> { self.inner.totp_now(s) }

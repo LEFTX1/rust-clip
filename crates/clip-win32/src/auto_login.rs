@@ -33,11 +33,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
+    UIA_NamePropertyId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_RETURN,
-    VK_SPACE,
+    IsWindowEnabled, VK_SPACE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -355,6 +355,7 @@ pub fn launch_inprivate_browser(url: &str) -> Result<(BrowserKind, u32)> {
     };
     let child = Command::new(exe)
         .arg(flag)
+        .arg("--new-window")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -645,6 +646,19 @@ fn is_closable_login_host(host: &str) -> bool {
 struct ChromeCloseInfo {
     addr: Option<String>,
     tab_count: usize,
+    handoff_prompt: bool,
+    named_address: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginCleanup {
+    Gone, Prompt, Unavailable, OtherPage(usize), Ready, WindowRequested, TabRequested(usize),
+}
+
+fn is_open_app_prompt(name: &str) -> bool {
+    let label = name.trim().to_ascii_lowercase().replace([' ', '“', '”', '"', '「', '」'], "");
+    ["openchatgpt", "opencodex", "打开chatgpt", "打开codex", "開啟chatgpt", "開啟codex"]
+        .iter().any(|prefix| label.starts_with(prefix))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1218,6 +1232,7 @@ unsafe fn handle_inspect_window_for_close(
         let mut addr_value: Option<String> = None;
         let mut fallback_addr: Option<String> = None;
         let mut tab_count = 0usize;
+        let mut handoff_prompt = !IsWindowEnabled(hwnd).as_bool();
 
         while let Some((el, depth)) = queue.pop_front() {
             visited += 1;
@@ -1228,15 +1243,20 @@ unsafe fn handle_inspect_window_for_close(
             if ct == Some(UIA_DocumentControlTypeId) {
                 continue;
             }
+            // Browser chrome only. Never invoke a protocol handler or grant permission.
+            if (ct == Some(UIA_ButtonControlTypeId) || ct == Some(UIA_WindowControlTypeId)
+                || ct == Some(UIA_TextControlTypeId)) && !el_is_offscreen(&el)
+                && is_open_app_prompt(&el_name(&el))
+            {
+                handoff_prompt = true;
+            }
             if ct == Some(UIA_TabItemControlTypeId) {
-                if !el_is_offscreen(&el) {
-                    tab_count = tab_count.saturating_add(1);
-                }
+                tab_count = tab_count.saturating_add(1);
                 continue;
             }
             if ct == Some(UIA_EditControlTypeId) && addr_value.is_none() {
                 let name = el_name(&el);
-                if is_address_bar_name(&name) {
+                if is_address_bar_name(&name) || name == "地址栏" || name.eq_ignore_ascii_case("Address bar") {
                     if let Some(v) = el_value(&el) {
                         addr_value = Some(v);
                     }
@@ -1247,9 +1267,6 @@ unsafe fn handle_inspect_window_for_close(
                     fallback_addr = Some(v);
                 }
             }
-            if addr_value.is_some() && tab_count >= 2 {
-                break;
-            }
             if depth >= MAX_CHROME_SCAN_DEPTH {
                 continue;
             }
@@ -1259,7 +1276,10 @@ unsafe fn handle_inspect_window_for_close(
                 queue.push_back((c, depth + 1));
             }
         }
-        Some(ChromeCloseInfo { addr: addr_value.or(fallback_addr), tab_count })
+        Some(ChromeCloseInfo {
+            named_address: addr_value.is_some(), addr: addr_value.or(fallback_addr),
+            tab_count, handoff_prompt,
+        })
     }
 }
 
@@ -1271,7 +1291,31 @@ fn inspect_window_for_close(hwnd_raw: isize) -> Option<ChromeCloseInfo> {
     uia_login_worker()
         .try_send(UiaRequest::InspectWindowForClose { hwnd_raw, reply: reply_tx })
         .ok()?;
-    reply_rx.recv_timeout(UIA_LOGIN_TIMEOUT).ok().flatten()
+    reply_rx.recv_timeout(Duration::from_millis(800)).ok().flatten()
+}
+
+fn cleanup_state(info: &ChromeCloseInfo) -> LoginCleanup {
+    if info.handoff_prompt { return LoginCleanup::Prompt; }
+    if !info.named_address || info.tab_count == 0 { return LoginCleanup::Unavailable; }
+    let Some(parsed) = info.addr.as_deref().and_then(extract_host_from_address_bar) else {
+        return LoginCleanup::Unavailable;
+    };
+    if matches!(classify_host_route(&parsed), Some(LoginPageState::Completed { .. })) {
+        LoginCleanup::Ready
+    } else {
+        LoginCleanup::OtherPage(info.tab_count)
+    }
+}
+
+/// One observation or close request. A queued window message is not proof of closure.
+pub fn cleanup_completed_page(hwnd_raw: isize, request: bool) -> LoginCleanup {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } { return LoginCleanup::Gone; }
+    let Some(info) = inspect_window_for_close(hwnd_raw) else { return LoginCleanup::Unavailable; };
+    let state = cleanup_state(&info);
+    if !request || state != LoginCleanup::Ready { return state; }
+    if !request_page_close(hwnd, info.tab_count, true) { return LoginCleanup::Unavailable; }
+    if info.tab_count == 1 { LoginCleanup::WindowRequested } else { LoginCleanup::TabRequested(info.tab_count) }
 }
 
 /// Return `true` if the target browser window (even in background) is on a completed OAuth callback host.
@@ -1294,13 +1338,17 @@ pub fn close_login_page(hwnd_raw: isize) -> bool {
         Some(raw) => extract_host_from_address_bar(raw).is_some_and(|p| is_closable_login_host(&p.host)),
         None => false,
     };
-    if !allowed_to_close {
+    if !allowed_to_close || info.handoff_prompt {
         return false;
     }
-    let hwnd = HWND(hwnd_raw as *mut _);
-    if info.tab_count <= 1 {
+    request_page_close(HWND(hwnd_raw as *mut _), info.tab_count, false)
+}
+
+fn request_page_close(hwnd: HWND, tabs: usize, completed_only: bool) -> bool {
+    if tabs == 1 {
         return unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() };
     }
+    if tabs == 0 { return false; }
     if let Some((pid, _)) = browser_info_for_hwnd(hwnd)
         && crate::process::is_process_elevated_by_pid(pid)
         && !is_current_process_elevated()
@@ -1317,6 +1365,10 @@ pub fn close_login_page(hwnd_raw: isize) -> bool {
         let _ = SetForegroundWindow(hwnd);
     });
     thread::sleep(Duration::from_millis(45));
+    if completed_only {
+        let Some(current) = inspect_window_for_close(hwnd.0 as isize) else { return false; };
+        if current.tab_count != tabs || cleanup_state(&current) != LoginCleanup::Ready { return false; }
+    }
     if unsafe { GetForegroundWindow() } != hwnd {
         return false;
     }
@@ -1326,7 +1378,9 @@ pub fn close_login_page(hwnd_raw: isize) -> bool {
         return false;
     }
     thread::sleep(Duration::from_millis(10));
-    dispatch_inputs(&up).is_ok()
+    let released = dispatch_inputs(&up).is_ok();
+    // Once Ctrl+W went down the tab may already be gone, even if key-up failed.
+    released || completed_only
 }
 
 struct DesktopSearch {
@@ -2070,6 +2124,29 @@ mod tests {
 
     fn btn(name: &str) -> ButtonSnap {
         ButtonSnap { name: name.into(), automation_id: String::new() }
+    }
+
+    #[test]
+    fn cleanup_waits_for_protocol_prompt_and_requires_known_browser_controls() {
+        for name in ["打开 ChatGPT", "Open ChatGPT?", "打开“ChatGPT”", "Open Codex"] {
+            assert!(is_open_app_prompt(name));
+        }
+        assert!(!is_open_app_prompt("Open new tab"));
+        let mut info = ChromeCloseInfo {
+            addr: Some("https://chatgpt.com/".into()), named_address: true,
+            tab_count: 1, handoff_prompt: true,
+        };
+        assert_eq!(cleanup_state(&info), LoginCleanup::Prompt);
+        info.handoff_prompt = false;
+        assert_eq!(cleanup_state(&info), LoginCleanup::Ready);
+        info.tab_count = 0;
+        assert_eq!(cleanup_state(&info), LoginCleanup::Unavailable);
+        info.tab_count = 2;
+        info.named_address = false;
+        assert_eq!(cleanup_state(&info), LoginCleanup::Unavailable);
+        info.named_address = true;
+        info.addr = Some("https://chatgpt.com.example.org/".into());
+        assert_eq!(cleanup_state(&info), LoginCleanup::OtherPage(2));
     }
 
     #[test]

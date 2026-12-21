@@ -27,7 +27,7 @@ impl ShapeCacheKey {
 /// Native GPUI 0.3.0 search bar with full Windows Chinese IME support (`EntityInputHandler`) & cached line shaping.
 pub struct SearchInput {
     id: SharedString, aria_label: SharedString, focus_handle: FocusHandle, theme: Theme,
-    content: SharedString, placeholder: SharedString, masked: bool,
+    content: SharedString, placeholder: SharedString, masked: bool, sensitive: bool,
     selected_range: Range<usize>, selection_reversed: bool, marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>, shape_key: Option<ShapeCacheKey>, last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool, scroll_x: Pixels,
@@ -55,13 +55,15 @@ impl SearchInput {
     pub fn new_with_id(id: impl Into<SharedString>, aria_label: impl Into<SharedString>, placeholder: impl Into<SharedString>, theme: Theme, cx: &mut Context<Self>) -> Self {
         Self {
             id: id.into(), aria_label: aria_label.into(), focus_handle: cx.focus_handle(), theme,
-            content: "".into(), placeholder: placeholder.into(), masked: false,
+            content: "".into(), placeholder: placeholder.into(), masked: false, sensitive: false,
             selected_range: 0..0, selection_reversed: false, marked_range: None,
             last_layout: None, shape_key: None, last_bounds: None, is_selecting: false, scroll_x: px(0.),
         }
     }
 
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        // Revealing a secret must not make it ordinary clipboard history.
+        self.sensitive |= masked;
         if self.masked != masked { self.masked = masked; self.invalidate_layout(); cx.notify(); }
     }
     pub fn is_masked(&self) -> bool { self.masked }
@@ -120,14 +122,20 @@ impl SearchInput {
             self.replace_text_in_range(None, &t.replace(['\r', '\n'], " "), w, cx);
         }
     }
-    fn copy(&mut self, _: &SearchCopy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        if self.masked || self.selected_range.is_empty() { return false; }
+        let text = &self.content[self.selected_range.clone()];
+        if self.sensitive {
+            return clip_win32::clipboard::write_plain_text(text, true).is_ok();
         }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        true
+    }
+    fn copy(&mut self, _: &SearchCopy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection(cx);
     }
     fn cut(&mut self, _: &SearchCut, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+        if self.copy_selection(cx) {
             self.replace_text_in_range(None, "", w, cx);
         }
     }
