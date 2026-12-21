@@ -504,18 +504,19 @@ impl ClipboardPopup {
         }
     }
 
-    /// Starts anti-bot-safe Win32 auto-login for a Codex account using the OpenAI OAuth URL in clipboard.
+    /// Starts anti-bot-safe Win32 auto-login for a Codex account.
+    /// Uses a valid OpenAI OAuth URL already in clipboard (fast path), or passes `oauth_url: None`
+    /// so Phase 0 automatically signs out of Codex Desktop and captures the login link.
     pub(super) fn start_codex_auto_switch(&mut self, entry: &AccountEntry, display_label: String, window: &mut Window, cx: &mut Context<Self>) {
         if entry.password.is_empty() {
             return self.set_toast("该账号未保存密码，无法自动切号", true, cx);
         }
-        let oauth_url = clip_win32::clipboard::read_clipboard_plain_text_raw(256 * 1024)
+        let clip_url = clip_win32::clipboard::read_clipboard_plain_text_raw(256 * 1024)
             .ok().flatten()
             .map(|s| s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>')).trim().to_string())
             .unwrap_or_default();
-        if !clip_core::is_allowed_openai_oauth_url(&oauth_url) {
-            return self.set_toast("请先在 ChatGPT Desktop 退出登录并复制 OpenAI 登录链接，再点「切号」", true, cx);
-        }
+        let oauth_url = clip_core::is_allowed_openai_oauth_url(&clip_url).then_some(clip_url);
+        let needs_desktop_prep = oauth_url.is_none();
         if let Some(prev) = self.accounts.auto_login.take() {
             prev.cancel();
         }
@@ -541,12 +542,19 @@ impl ClipboardPopup {
         self.accounts.auto_login_epoch = self.accounts.auto_login_epoch.wrapping_add(1);
         self.accounts.auto_login_task = None;
 
-        self.leave_accounts_session(window, cx);
         self.active_tab = ActiveTab::All;
         self.view_gen = self.view_gen.wrapping_add(1);
-        self.refresh_list_with_cx(cx);
         self.ensure_auto_login_ticker(cx);
-        self.set_toast("已打开无痕窗口，正在自动填表切号…", false, cx);
+        if needs_desktop_prep {
+            // Hide immediately so the popup never covers Codex Desktop's bottom-left profile button.
+            // `ExternalDismiss` avoids restoring an unrelated window over Codex, leaves `auto_login`
+            // ticking, and keeps `ActiveTab::All` selected so reopening Win+V shows live progress.
+            self.hide_popup_with_reason(HideReason::ExternalDismiss, window, cx);
+        } else {
+            self.leave_accounts_session(window, cx);
+            self.refresh_list_with_cx(cx);
+            self.set_toast("已打开无痕窗口，正在自动填表切号…", false, cx);
+        }
     }
 
     pub(super) fn toggle_auto_submit(&mut self, cx: &mut Context<Self>) {
@@ -643,13 +651,27 @@ impl ClipboardPopup {
         };
         let title = format!("自动切号 · {}", status.account_label);
         let btn_lbl = if status.active { "停止" } else { "关闭" };
+        let browser_pill = if !status.browser.is_empty() {
+            Some(status.browser.clone())
+        } else if status.stage == S::PreparingDesktop {
+            Some("Codex 准备".to_string())
+        } else {
+            None
+        };
+        let step_pill = if status.stage == S::PreparingDesktop && status.step == 0 {
+            Some("准备".to_string())
+        } else if status.total_steps > 0 {
+            Some(format!("{}/{}", status.step, status.total_steps))
+        } else {
+            None
+        };
         ui::card(theme.panel_bg, border, 8.5, 10.).flex().flex_col().gap(px(5.))
             .child(ui::row_between(5.)
                 .child(ui::row(5.).flex_1().min_w_0()
                     .child(div().size(px(6.5)).flex_shrink_0().rounded_full().bg(fg).opacity(pulse))
                     .child(ui::txt_w(title, 11., gpui::FontWeight::SEMIBOLD, theme.text_primary).flex_1().min_w_0().whitespace_nowrap().overflow_hidden())
-                    .when(!status.browser.is_empty(), |r| r.child(ui::pill(status.browser.clone(), theme.card_bg, theme.text_secondary).flex_shrink_0().text_size(px(9.))))
-                    .when(status.total_steps > 0, |r| r.child(ui::pill(format!("{}/{}", status.step, status.total_steps), soft_bg, fg).flex_shrink_0().font_family("Consolas").text_size(px(9.)))))
+                    .when_some(browser_pill, |r, lbl| r.child(ui::pill(lbl, theme.card_bg, theme.text_secondary).flex_shrink_0().text_size(px(9.))))
+                    .when_some(step_pill, |r, lbl| r.child(ui::pill(lbl, soft_bg, fg).flex_shrink_0().font_family("Consolas").text_size(px(9.)))))
                 .child(ui::row(4.).flex_shrink_0()
                     .when(status.active, |r| {
                         let on = self.accounts.auto_submit;

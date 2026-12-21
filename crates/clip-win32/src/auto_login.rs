@@ -3,8 +3,10 @@
 //! Strictly zero CDP, `--remote-debugging-port`, WebDriver, Playwright, or CAPTCHA bypass.
 
 use crate::error::{Result, Win32Error};
-use crate::process::{is_current_process_elevated, query_process_image_path, query_window_title};
-use crate::{to_wide, vk_input, with_attached_focus};
+use crate::process::{
+    is_current_process_elevated, query_process_image_path, query_window_class, query_window_title,
+};
+use crate::{send_vk_noname_pulse, to_wide, vk_input, with_attached_focus};
 use crossbeam_channel::{Sender, bounded};
 use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
@@ -13,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -21,29 +23,33 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
     RegQueryValueExW,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationInvokePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
     UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_RETURN,
+    INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_RETURN,
+    VK_SPACE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetForegroundWindow,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const UIA_LOGIN_TIMEOUT: Duration = Duration::from_millis(250);
+const UIA_DESKTOP_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_CHROME_SCAN_NODES: usize = 220;
 const MAX_CHROME_SCAN_DEPTH: usize = 14;
 const MAX_DOC_SCAN_NODES: usize = 250;
@@ -641,11 +647,72 @@ struct ChromeCloseInfo {
     tab_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexDesktopAction {
+    OpenSidebar,
+    OpenProfileMenu,
+    ClickSignOut,
+    ConfirmSignOut,
+    ClickSignIn,
+    ClickCopyLoginLink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexDesktopState {
+    NotFound,
+    Loading,
+    LoggedIn { has_profile_menu: bool, has_sidebar_toggle: bool },
+    ProfileMenuOpen { has_sign_out: bool },
+    ConfirmSignOutOpen,
+    LoggedOut { has_sign_in: bool },
+    WaitingForBrowser { has_copy_link: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexDesktopProbe {
+    pub hwnd_raw: isize,
+    pub state: CodexDesktopState,
+}
+
+#[derive(Debug, Clone)]
+struct DesktopActionTarget {
+    is_hyperlink: bool,
+    element: IUIAutomationElement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopActionStrategy {
+    FocusThenSendEnter,
+    InvokeThenPostEnter,
+    FocusThenPostKey,
+}
+
+fn desktop_action_strategy(_action: CodexDesktopAction, attempt: u8) -> DesktopActionStrategy {
+    match attempt {
+        0 => DesktopActionStrategy::FocusThenSendEnter,
+        1 => DesktopActionStrategy::InvokeThenPostEnter,
+        _ => DesktopActionStrategy::FocusThenPostKey,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopActionOutcome {
+    Invoked,
+    Focused { is_hyperlink: bool },
+}
+
 enum UiaRequest {
     Probe { target_pid: Option<u32>, reply: Sender<LoginProbe> },
     Focus { kind: LoginInputKind, target_pid: Option<u32>, reply: Sender<Result<isize>> },
     Submit { kind: LoginInputKind, target_pid: Option<u32>, hwnd_raw: isize, prefer_enter: bool, reply: Sender<Result<()>> },
     InspectWindowForClose { hwnd_raw: isize, reply: Sender<Option<ChromeCloseInfo>> },
+    ProbeCodexDesktop { hwnd_raw: isize, reply: Sender<CodexDesktopState> },
+    PrepareCodexDesktopAction {
+        hwnd_raw: isize,
+        action: CodexDesktopAction,
+        prefer_invoke: bool,
+        reply: Sender<Result<DesktopActionOutcome>>,
+    },
 }
 
 fn uia_login_worker() -> &'static Sender<UiaRequest> {
@@ -668,10 +735,18 @@ fn uia_login_worker() -> &'static Sender<UiaRequest> {
                     UIA_IsPasswordPropertyId,
                     UIA_IsEnabledPropertyId,
                     UIA_IsOffscreenPropertyId,
+                    UIA_BoundingRectanglePropertyId,
                 ] {
                     req.AddProperty(id).ok()?;
                 }
                 Some(req)
+            });
+            let desktop_cond: Option<IUIAutomationCondition> = automation.as_ref().and_then(|a| {
+                let c_btn = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0)).ok()?;
+                let c_menu = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_MenuItemControlTypeId.0)).ok()?;
+                let c_link = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_HyperlinkControlTypeId.0)).ok()?;
+                let c_or1 = a.CreateOrCondition(&c_btn, &c_menu).ok()?;
+                a.CreateOrCondition(&c_or1, &c_link).ok()
             });
             while let Ok(req) = req_rx.recv() {
                 match req {
@@ -691,8 +766,24 @@ fn uia_login_worker() -> &'static Sender<UiaRequest> {
                         let out = handle_inspect_window_for_close(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), hwnd_raw);
                         let _ = reply.send(out);
                     }
+                    UiaRequest::ProbeCodexDesktop { hwnd_raw, reply } => {
+                        let out = handle_probe_codex_desktop(automation.as_ref(), desktop_cond.as_ref(), cache_req.as_ref(), hwnd_raw);
+                        let _ = reply.send(out);
+                    }
+                    UiaRequest::PrepareCodexDesktopAction { hwnd_raw, action, prefer_invoke, reply } => {
+                        let out = handle_prepare_codex_desktop_action(
+                            automation.as_ref(),
+                            desktop_cond.as_ref(),
+                            cache_req.as_ref(),
+                            hwnd_raw,
+                            action,
+                            prefer_invoke,
+                        );
+                        let _ = reply.send(out);
+                    }
                 }
             }
+            drop(desktop_cond);
             drop(cache_req);
             drop(walker);
             drop(automation);
@@ -1240,7 +1331,9 @@ pub fn close_login_page(hwnd_raw: isize) -> bool {
 
 struct DesktopSearch {
     exact_hwnd: HWND,
+    exact_score: (bool, i64),
     title_hwnd: HWND,
+    title_score: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1250,9 +1343,41 @@ enum DesktopWindowMatch {
     ExactProcess,
 }
 
+fn is_ignored_desktop_window_class(class_name: &str) -> bool {
+    let l = class_name.trim().to_ascii_lowercase();
+    l == "ime"
+        || l.contains("msctfime")
+        || l.starts_with("sopy_")
+        || l.starts_with("class_sopy_")
+        || l.contains("sogou")
+        || l.starts_with("tooltips")
+        || l == "chrome_widgetwin_0"
+        || l.starts_with("owlelectron_")
+        || l == "oleddewndclass"
+        || l == "base_powermessagewindow"
+}
+
+fn desktop_window_size_ok(rect: [i32; 4], is_iconic: bool) -> bool {
+    if is_iconic {
+        return true;
+    }
+    (rect[2] - rect[0]) >= 320 && (rect[3] - rect[1]) >= 240
+}
+
 fn match_chatgpt_desktop_window(hwnd: HWND) -> DesktopWindowMatch {
     unsafe {
         if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return DesktopWindowMatch::None;
+        }
+        if is_ignored_desktop_window_class(&query_window_class(hwnd)) {
+            return DesktopWindowMatch::None;
+        }
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let mut rc = RECT::default();
+        if !is_iconic
+            && (!GetWindowRect(hwnd, &mut rc).is_ok()
+                || !desktop_window_size_ok([rc.left, rc.top, rc.right, rc.bottom], false))
+        {
             return DesktopWindowMatch::None;
         }
         let mut pid = 0u32;
@@ -1271,7 +1396,7 @@ fn match_chatgpt_desktop_window(hwnd: HWND) -> DesktopWindowMatch {
             exe_lower.as_str(),
             "msedge.exe" | "chrome.exe" | "brave.exe" | "firefox.exe" | "opera.exe"
                 | "vivaldi.exe" | "arc.exe" | "rust-clip.exe" | "code.exe" | "code - insiders.exe"
-                | "antigravity.exe"
+                | "antigravity.exe" | "skydive.exe"
         ) {
             return DesktopWindowMatch::None;
         }
@@ -1296,40 +1421,78 @@ pub fn is_chatgpt_desktop_foreground() -> bool {
 unsafe extern "system" fn enum_chatgpt_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
         let search = &mut *(lparam.0 as *mut DesktopSearch);
-        match match_chatgpt_desktop_window(hwnd) {
+        let m = match_chatgpt_desktop_window(hwnd);
+        if m == DesktopWindowMatch::None {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        let area = if GetWindowRect(hwnd, &mut rc).is_ok() {
+            i64::from((rc.right - rc.left).max(0)) * i64::from((rc.bottom - rc.top).max(0))
+        } else {
+            0
+        };
+        match m {
             DesktopWindowMatch::ExactProcess => {
-                search.exact_hwnd = hwnd;
-                BOOL(0)
+                let has_title = !query_window_title(hwnd).trim().is_empty();
+                let score = (has_title, area);
+                if search.exact_hwnd.0.is_null() || score > search.exact_score {
+                    search.exact_hwnd = hwnd;
+                    search.exact_score = score;
+                }
             }
             DesktopWindowMatch::Title => {
-                if search.title_hwnd.0.is_null() {
+                if search.title_hwnd.0.is_null() || area > search.title_score {
                     search.title_hwnd = hwnd;
+                    search.title_score = area;
                 }
-                BOOL(1)
             }
-            DesktopWindowMatch::None => BOOL(1),
+            DesktopWindowMatch::None => {}
         }
+        BOOL(1)
     }
 }
 
-/// Focus an open ChatGPT Desktop window (excluding browsers & RustClip), optionally launching `chatgpt://`.
-pub fn focus_chatgpt_desktop(launch_fallback: bool) -> bool {
-    let mut search = DesktopSearch { exact_hwnd: HWND::default(), title_hwnd: HWND::default() };
+fn find_chatgpt_desktop_hwnd() -> Option<HWND> {
+    let mut search = DesktopSearch {
+        exact_hwnd: HWND::default(),
+        exact_score: (false, -1),
+        title_hwnd: HWND::default(),
+        title_score: -1,
+    };
     unsafe {
         let _ = EnumWindows(Some(enum_chatgpt_windows), LPARAM(&mut search as *mut _ as isize));
     }
     let target = if !search.exact_hwnd.0.is_null() { search.exact_hwnd } else { search.title_hwnd };
-    if !target.0.is_null() {
-        unsafe {
-            if IsIconic(target).as_bool() {
-                let _ = ShowWindow(target, SW_RESTORE);
-            }
+    (!target.0.is_null()).then_some(target)
+}
+
+fn bring_hwnd_to_foreground_with_retry(target: HWND) -> bool {
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
         }
+    }
+    for attempt in 0..2 {
+        send_vk_noname_pulse();
         with_attached_focus(target, true, || unsafe {
             let _ = BringWindowToTop(target);
             let _ = SetForegroundWindow(target);
         });
-        return true;
+        thread::sleep(Duration::from_millis(60));
+        if unsafe { GetForegroundWindow() } == target {
+            return true;
+        }
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    unsafe { GetForegroundWindow() == target }
+}
+
+/// Focus an open ChatGPT Desktop window (excluding browsers & RustClip), optionally launching `chatgpt://`.
+pub fn focus_chatgpt_desktop(launch_fallback: bool) -> bool {
+    if let Some(target) = find_chatgpt_desktop_hwnd() {
+        return bring_hwnd_to_foreground_with_retry(target);
     }
     if launch_fallback {
         let op = to_wide("open");
@@ -1340,6 +1503,556 @@ pub fn focus_chatgpt_desktop(launch_fallback: bool) -> bool {
         return res.0 as isize > 32;
     }
     false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopControlKind {
+    Button,
+    MenuItem,
+    Hyperlink,
+}
+
+#[derive(Debug, Clone)]
+struct DesktopNodeSnap {
+    name: String,
+    kind: DesktopControlKind,
+    rect: [i32; 4], // [left, top, right, bottom]
+}
+
+fn is_copy_login_link_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    let zh = l.contains("复制") && (l.contains("链接") || l.contains("网址") || l.contains("地址") || l.contains("url"));
+    let en = l.contains("copy") && (l.contains("link") || l.contains("url"));
+    zh || en
+}
+
+fn is_cancel_button_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    l == "取消" || l == "cancel" || l.starts_with("取消 ") || l.starts_with("cancel ")
+}
+
+fn is_sign_out_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    if is_cancel_button_name(&l)
+        || contains_any(&l, &["关闭", "归档", "隐藏", "close", "archive", "hide"])
+    {
+        return false;
+    }
+    contains_any(&l, &["退出登录", "退出账号", "登出", "注销", "log out", "sign out", "logout", "signout"])
+}
+
+fn is_profile_menu_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    contains_any(&l, &["打开个人资料菜单", "open profile menu", "profile menu", "account menu"])
+}
+
+fn is_sidebar_toggle_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    contains_any(&l, &["展开侧边栏", "打开侧边栏", "显示侧边栏", "open sidebar", "show sidebar"])
+}
+
+fn is_excluded_sign_in_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    is_copy_login_link_name(&l)
+        || is_sign_out_name(&l)
+        || contains_any(
+            &l,
+            &[
+                "使用其他方式登录",
+                "其他方式",
+                "another way",
+                "api key",
+                "api 密钥",
+                "注册",
+                "sign up",
+                "create account",
+            ],
+        )
+}
+
+fn is_preferred_sign_in_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    if is_excluded_sign_in_name(&l) {
+        return false;
+    }
+    contains_any(
+        &l,
+        &[
+            "使用其他账户",
+            "使用其他账号",
+            "切换账户",
+            "切换账号",
+            "use another account",
+            "use a different account",
+            "switch account",
+        ],
+    )
+}
+
+fn is_sign_in_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    if is_excluded_sign_in_name(&l) {
+        return false;
+    }
+    contains_any(
+        &l,
+        &[
+            "使用 chatgpt 登录",
+            "使用chatgpt登录",
+            "继续登录",
+            "sign in with chatgpt",
+            "continue with chatgpt",
+            "sign in",
+            "log in",
+        ],
+    ) || l == "登录"
+}
+
+fn rect_area_ok(r: [i32; 4]) -> bool {
+    r[2] > r[0] && r[3] > r[1]
+}
+
+fn classify_codex_desktop_snapshot(
+    nodes: &[DesktopNodeSnap],
+) -> (CodexDesktopState, [Option<usize>; 6]) {
+    let mut copy_link_idx: Option<usize> = None;
+    let mut sign_out_menu_idx: Option<usize> = None;
+    let mut sign_out_btn_idx: Option<usize> = None;
+    let mut has_cancel_btn = false;
+    let mut profile_idx: Option<usize> = None;
+    let mut profile_score: (i32, i32) = (i32::MIN, i32::MAX); // max bottom, min left
+    let mut preferred_sign_in_idx: Option<usize> = None;
+    let mut fallback_sign_in_idx: Option<usize> = None;
+    let mut sidebar_idx: Option<usize> = None;
+
+    for (i, n) in nodes.iter().enumerate() {
+        if !rect_area_ok(n.rect) {
+            continue;
+        }
+        let is_btn_or_link = matches!(n.kind, DesktopControlKind::Button | DesktopControlKind::Hyperlink);
+        if is_btn_or_link && copy_link_idx.is_none() && is_copy_login_link_name(&n.name) {
+            copy_link_idx = Some(i);
+            continue;
+        }
+        if is_sign_out_name(&n.name) {
+            match n.kind {
+                DesktopControlKind::MenuItem => {
+                    if sign_out_menu_idx.is_none() {
+                        sign_out_menu_idx = Some(i);
+                    }
+                }
+                DesktopControlKind::Button => {
+                    if sign_out_btn_idx.is_none() {
+                        sign_out_btn_idx = Some(i);
+                    }
+                }
+                DesktopControlKind::Hyperlink => {}
+            }
+            continue;
+        }
+        if n.kind == DesktopControlKind::Button && is_cancel_button_name(&n.name) {
+            has_cancel_btn = true;
+            continue;
+        }
+        if n.kind == DesktopControlKind::Button && is_profile_menu_name(&n.name) {
+            // Prefer bottom-left profile trigger (highest bottom Y, lowest left X).
+            let score = (n.rect[3], -n.rect[0]);
+            if profile_idx.is_none() || score > profile_score {
+                profile_idx = Some(i);
+                profile_score = score;
+            }
+            continue;
+        }
+        if is_btn_or_link {
+            if preferred_sign_in_idx.is_none() && is_preferred_sign_in_name(&n.name) {
+                preferred_sign_in_idx = Some(i);
+                continue;
+            }
+            if fallback_sign_in_idx.is_none() && is_sign_in_name(&n.name) {
+                fallback_sign_in_idx = Some(i);
+                continue;
+            }
+        }
+        if n.kind == DesktopControlKind::Button && sidebar_idx.is_none() && is_sidebar_toggle_name(&n.name) {
+            sidebar_idx = Some(i);
+        }
+    }
+
+    let sign_in_idx = preferred_sign_in_idx.or(fallback_sign_in_idx);
+
+    let confirm_sign_out_idx = if has_cancel_btn && sign_out_btn_idx.is_some() {
+        sign_out_btn_idx
+    } else {
+        None
+    };
+    let sign_out_idx = sign_out_menu_idx.or(sign_out_btn_idx);
+
+    let state = if copy_link_idx.is_some() {
+        CodexDesktopState::WaitingForBrowser { has_copy_link: true }
+    } else if confirm_sign_out_idx.is_some() {
+        CodexDesktopState::ConfirmSignOutOpen
+    } else if sign_out_idx.is_some() {
+        CodexDesktopState::ProfileMenuOpen { has_sign_out: true }
+    } else if profile_idx.is_some() {
+        CodexDesktopState::LoggedIn {
+            has_profile_menu: true,
+            has_sidebar_toggle: sidebar_idx.is_some(),
+        }
+    } else if sign_in_idx.is_some() {
+        CodexDesktopState::LoggedOut { has_sign_in: true }
+    } else if sidebar_idx.is_some() {
+        CodexDesktopState::LoggedIn {
+            has_profile_menu: false,
+            has_sidebar_toggle: true,
+        }
+    } else {
+        CodexDesktopState::Loading
+    };
+
+    // Indexed by CodexDesktopAction discriminant order.
+    let actions = [
+        sidebar_idx,
+        profile_idx,
+        sign_out_idx,
+        confirm_sign_out_idx,
+        sign_in_idx,
+        copy_link_idx,
+    ];
+    (state, actions)
+}
+
+fn action_slot(action: CodexDesktopAction) -> usize {
+    match action {
+        CodexDesktopAction::OpenSidebar => 0,
+        CodexDesktopAction::OpenProfileMenu => 1,
+        CodexDesktopAction::ClickSignOut => 2,
+        CodexDesktopAction::ConfirmSignOut => 3,
+        CodexDesktopAction::ClickSignIn => 4,
+        CodexDesktopAction::ClickCopyLoginLink => 5,
+    }
+}
+
+unsafe fn el_bounding_rect(el: &IUIAutomationElement) -> Option<RECT> {
+    unsafe { el.CachedBoundingRectangle().or_else(|_| el.CurrentBoundingRectangle()).ok() }
+}
+
+unsafe fn scan_codex_desktop(
+    automation: Option<&IUIAutomation>,
+    desktop_cond: Option<&IUIAutomationCondition>,
+    cache_req: Option<&IUIAutomationCacheRequest>,
+    hwnd_raw: isize,
+) -> Option<(CodexDesktopState, [Option<DesktopActionTarget>; 6])> {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if hwnd_raw == 0 || unsafe { !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+        return None;
+    }
+    let (Some(automation), Some(desktop_cond), Some(cache_req)) = (automation, desktop_cond, cache_req) else {
+        return Some((CodexDesktopState::Loading, [const { None }; 6]));
+    };
+    let mut win_rc = RECT::default();
+    let has_win_rc = unsafe { GetWindowRect(hwnd, &mut win_rc).is_ok() };
+    unsafe {
+        let root = automation.ElementFromHandle(hwnd).ok()?;
+        let arr = root.FindAllBuildCache(TreeScope_Descendants, desktop_cond, cache_req).ok()?;
+        let len = arr.Length().ok()?.max(0);
+        let mut nodes = Vec::with_capacity((len as usize).min(256));
+        let mut els: Vec<IUIAutomationElement> = Vec::with_capacity((len as usize).min(256));
+
+        for idx in 0..len {
+            let Ok(el) = arr.GetElement(idx) else { continue; };
+            if el_is_offscreen(&el) || !el_is_enabled(&el) {
+                continue;
+            }
+            let ct = el_control_type(&el);
+            let kind = if ct == Some(UIA_ButtonControlTypeId) {
+                DesktopControlKind::Button
+            } else if ct == Some(UIA_MenuItemControlTypeId) {
+                DesktopControlKind::MenuItem
+            } else if ct == Some(UIA_HyperlinkControlTypeId) {
+                DesktopControlKind::Hyperlink
+            } else {
+                continue;
+            };
+            let Some(rc) = el_bounding_rect(&el) else { continue; };
+            if rc.right <= rc.left || rc.bottom <= rc.top {
+                continue;
+            }
+            if has_win_rc
+                && (rc.right <= win_rc.left
+                    || rc.left >= win_rc.right
+                    || rc.bottom <= win_rc.top
+                    || rc.top >= win_rc.bottom)
+            {
+                continue;
+            }
+            let name = el_name(&el);
+            if !name.trim().is_empty() {
+                nodes.push(DesktopNodeSnap {
+                    name,
+                    kind,
+                    rect: [rc.left, rc.top, rc.right, rc.bottom],
+                });
+                els.push(el);
+            }
+        }
+
+        let (state, idxs) = classify_codex_desktop_snapshot(&nodes);
+        let targets = idxs.map(|opt| {
+            opt.map(|i| DesktopActionTarget {
+                is_hyperlink: nodes[i].kind == DesktopControlKind::Hyperlink,
+                element: els[i].clone(),
+            })
+        });
+        Some((state, targets))
+    }
+}
+
+unsafe fn handle_probe_codex_desktop(
+    automation: Option<&IUIAutomation>,
+    desktop_cond: Option<&IUIAutomationCondition>,
+    cache_req: Option<&IUIAutomationCacheRequest>,
+    hwnd_raw: isize,
+) -> CodexDesktopState {
+    unsafe {
+        scan_codex_desktop(automation, desktop_cond, cache_req, hwnd_raw)
+            .map(|(s, _)| s)
+            .unwrap_or(CodexDesktopState::NotFound)
+    }
+}
+
+/// Pure-UIA step inside `uia_login_worker` (never calls `SendInput` or sleeps here, so a hung
+/// `WH_MOUSE_LL` hook in another process such as Skydive can never deadlock our UIA worker).
+unsafe fn handle_prepare_codex_desktop_action(
+    automation: Option<&IUIAutomation>,
+    desktop_cond: Option<&IUIAutomationCondition>,
+    cache_req: Option<&IUIAutomationCacheRequest>,
+    hwnd_raw: isize,
+    action: CodexDesktopAction,
+    prefer_invoke: bool,
+) -> Result<DesktopActionOutcome> {
+    let Some((_, targets)) = (unsafe { scan_codex_desktop(automation, desktop_cond, cache_req, hwnd_raw) }) else {
+        return Err(Win32Error::InvalidArg("Codex 桌面端窗口已关闭".into()));
+    };
+    let Some(target) = targets[action_slot(action)].clone() else {
+        return Err(Win32Error::InvalidArg("未在 Codex 桌面端找到目标按钮".into()));
+    };
+    let try_invoke = || -> bool {
+        unsafe {
+            target
+                .element
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .ok()
+                .is_some_and(|inv| inv.Invoke().is_ok())
+        }
+    };
+    if prefer_invoke && try_invoke() {
+        return Ok(DesktopActionOutcome::Invoked);
+    }
+    if unsafe { target.element.SetFocus() }.is_ok() {
+        return Ok(DesktopActionOutcome::Focused { is_hyperlink: target.is_hyperlink });
+    }
+    if !prefer_invoke && try_invoke() {
+        return Ok(DesktopActionOutcome::Invoked);
+    }
+    Err(Win32Error::InvalidArg("聚焦或触发 Codex 桌面端控件失败".into()))
+}
+
+fn post_key_to_hwnd(hwnd: HWND, vk: VIRTUAL_KEY) -> Result<()> {
+    unsafe {
+        let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as usize;
+        let down_lparam = LPARAM((1usize | (scan << 16)) as isize);
+        let up_lparam = LPARAM((1usize | (scan << 16) | (1usize << 30) | (1usize << 31)) as isize);
+        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk.0 as usize), down_lparam)
+            .map_err(|e| Win32Error::api("PostMessageW(WM_KEYDOWN)", e))?;
+        thread::sleep(Duration::from_millis(15));
+        PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(vk.0 as usize), up_lparam)
+            .map_err(|e| Win32Error::api("PostMessageW(WM_KEYUP)", e))?;
+    }
+    Ok(())
+}
+
+fn send_key_to_desktop_hwnd(hwnd: HWND, vk: VIRTUAL_KEY, prefer_send_input: bool) -> Result<()> {
+    if prefer_send_input && is_hwnd_foreground_or_same_root(hwnd) {
+        let res = dispatch_inputs(&[vk_input(vk, false, false)]).and_then(|()| {
+            thread::sleep(Duration::from_millis(15));
+            dispatch_inputs(&[vk_input(vk, true, false)])
+        });
+        if res.is_ok() {
+            return Ok(());
+        }
+    }
+    post_key_to_hwnd(hwnd, vk)
+}
+
+/// Probe the running Codex / ChatGPT Desktop window (single-RPC `FindAllBuildCache`, `1200ms` timeout).
+pub fn probe_codex_desktop() -> CodexDesktopProbe {
+    let Some(hwnd) = find_chatgpt_desktop_hwnd() else {
+        return CodexDesktopProbe { hwnd_raw: 0, state: CodexDesktopState::NotFound };
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    let (reply_tx, reply_rx) = bounded(1);
+    if uia_login_worker()
+        .try_send(UiaRequest::ProbeCodexDesktop { hwnd_raw, reply: reply_tx })
+        .is_err()
+    {
+        return CodexDesktopProbe { hwnd_raw, state: CodexDesktopState::Loading };
+    }
+    let state = reply_rx
+        .recv_timeout(UIA_DESKTOP_TIMEOUT)
+        .unwrap_or(CodexDesktopState::Loading);
+    CodexDesktopProbe { hwnd_raw, state }
+}
+
+/// Bring Codex Desktop to foreground and activate `action` via UIA `SetFocus()` + keyboard /
+/// `InvokePattern` (Radix-safe, zero cursor hijacking, never calls `SendInput(INPUT_MOUSE)`).
+pub fn perform_codex_desktop_action(hwnd_raw: isize, action: CodexDesktopAction) -> Result<()> {
+    perform_codex_desktop_action_with_attempt(hwnd_raw, action, 0)
+}
+
+/// Retry-aware variant of [`perform_codex_desktop_action`] cycling `SetFocus + SendInput(Enter)` ->
+/// `UIA Invoke / PostMessage(Enter)` -> `SetFocus + PostMessage(Space/Enter)`.
+pub fn perform_codex_desktop_action_with_attempt(
+    hwnd_raw: isize,
+    action: CodexDesktopAction,
+    attempt: u8,
+) -> Result<()> {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if hwnd_raw == 0 || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return Err(Win32Error::InvalidArg("Codex 桌面端窗口无效或已关闭".into()));
+    }
+    if !bring_hwnd_to_foreground_with_retry(hwnd) {
+        return Err(Win32Error::InvalidArg("无法将 Codex 桌面端切到前台".into()));
+    }
+    let strategy = desktop_action_strategy(action, attempt);
+    let prefer_invoke = strategy == DesktopActionStrategy::InvokeThenPostEnter;
+    let (reply_tx, reply_rx) = bounded(1);
+    uia_login_worker()
+        .try_send(UiaRequest::PrepareCodexDesktopAction {
+            hwnd_raw,
+            action,
+            prefer_invoke,
+            reply: reply_tx,
+        })
+        .map_err(|_| Win32Error::InvalidArg("桌面自动化线程繁忙，请稍候".into()))?;
+    let outcome = reply_rx
+        .recv_timeout(UIA_DESKTOP_TIMEOUT)
+        .map_err(|_| Win32Error::InvalidArg("操作 Codex 桌面端超时".into()))??;
+    match outcome {
+        DesktopActionOutcome::Invoked => Ok(()),
+        DesktopActionOutcome::Focused { is_hyperlink } => {
+            thread::sleep(Duration::from_millis(35));
+            if !is_hwnd_foreground_or_same_root(hwnd) {
+                let _ = bring_hwnd_to_foreground_with_retry(hwnd);
+            }
+            match strategy {
+                DesktopActionStrategy::FocusThenSendEnter => {
+                    send_key_to_desktop_hwnd(hwnd, VK_RETURN, true)
+                }
+                DesktopActionStrategy::InvokeThenPostEnter => {
+                    send_key_to_desktop_hwnd(hwnd, VK_RETURN, false)
+                }
+                DesktopActionStrategy::FocusThenPostKey => {
+                    let vk = if is_hyperlink { VK_RETURN } else { VK_SPACE };
+                    send_key_to_desktop_hwnd(hwnd, vk, false)
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn enum_browser_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() && browser_info_for_hwnd(hwnd).is_some() {
+            let out = &mut *(lparam.0 as *mut Vec<isize>);
+            out.push(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+}
+
+/// Snapshot all currently visible top-level `msedge.exe` / `chrome.exe` HWNDs.
+pub fn snapshot_browser_hwnds() -> Vec<isize> {
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_browser_hwnds), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}
+
+/// Close newly opened normal-browser login windows (or the active login tab in a pre-existing window).
+/// Strictly guarded by `close_login_page` host verification so unrelated pages are never closed.
+pub fn close_newly_opened_login_browsers(before_hwnds: &[isize]) -> usize {
+    let now = snapshot_browser_hwnds();
+    let mut closed = 0usize;
+    let mut closed_any_new = false;
+    for hwnd_raw in now {
+        if !before_hwnds.contains(&hwnd_raw) && close_login_page(hwnd_raw) {
+            closed += 1;
+            closed_any_new = true;
+        }
+    }
+    if !closed_any_new {
+        for &hwnd_raw in before_hwnds {
+            if is_browser_window_alive(hwnd_raw) && close_login_page(hwnd_raw) {
+                closed += 1;
+            }
+        }
+    }
+    closed
+}
+
+/// Actively bring the newly launched InPrivate/Incognito login browser window to foreground.
+/// Priority 1: a visible browser HWND not in `before_hwnds` (preferring `preferred`).
+/// Priority 2: a pre-existing browser HWND whose active tab is on an OpenAI/ChatGPT login host or blank/loading.
+pub fn focus_login_browser(before_hwnds: &[isize], preferred: Option<BrowserKind>) -> Option<isize> {
+    let now = snapshot_browser_hwnds();
+    let matches_preferred = |hwnd_raw: isize| -> bool {
+        let Some(want) = preferred else { return true; };
+        let hwnd = HWND(hwnd_raw as *mut _);
+        browser_info_for_hwnd(hwnd).is_some_and(|(_, kind)| kind == want)
+    };
+
+    // Priority 1: brand-new browser window not present in `before_hwnds`.
+    let new_target = now
+        .iter()
+        .copied()
+        .find(|&h| !before_hwnds.contains(&h) && matches_preferred(h))
+        .or_else(|| now.iter().copied().find(|&h| !before_hwnds.contains(&h)));
+
+    if let Some(hwnd_raw) = new_target {
+        let _ = bring_hwnd_to_foreground_with_retry(HWND(hwnd_raw as *mut _));
+        return Some(hwnd_raw);
+    }
+
+    // Priority 2: new tab opened inside a pre-existing browser window.
+    let is_login_or_blank = |hwnd_raw: isize| -> bool {
+        let Some(info) = inspect_window_for_close(hwnd_raw) else { return false; };
+        let Some(addr_raw) = info.addr else { return false; };
+        if is_internal_blank_address(&addr_raw) {
+            return true;
+        }
+        extract_host_from_address_bar(&addr_raw)
+            .is_some_and(|p| !p.explicit_http && is_allowed_login_host_and_path(&p.host, &p.path))
+    };
+
+    let existing_target = now
+        .iter()
+        .copied()
+        .find(|&h| before_hwnds.contains(&h) && matches_preferred(h) && is_login_or_blank(h))
+        .or_else(|| {
+            preferred.and_then(|_| {
+                now.iter()
+                    .copied()
+                    .find(|&h| before_hwnds.contains(&h) && !matches_preferred(h) && is_login_or_blank(h))
+            })
+        });
+
+    if let Some(hwnd_raw) = existing_target {
+        let _ = bring_hwnd_to_foreground_with_retry(HWND(hwnd_raw as *mut _));
+        return Some(hwnd_raw);
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1519,5 +2232,137 @@ mod tests {
         ] {
             assert!(!is_closable_login_host(bad), "expected reject: {bad}");
         }
+    }
+
+    #[test]
+    fn codex_desktop_classifier_avoids_chat_copy_false_positives_and_maps_states() {
+        let node = |name: &str, kind: DesktopControlKind, rect: [i32; 4]| DesktopNodeSnap {
+            name: name.into(),
+            kind,
+            rect,
+        };
+        let chat = vec![
+            node("复制", DesktopControlKind::Button, [400, 300, 440, 330]),
+            node("复制消息", DesktopControlKind::Button, [450, 300, 520, 330]),
+            node("复制表格", DesktopControlKind::Button, [530, 300, 600, 330]),
+            node("复制代码", DesktopControlKind::Button, [610, 300, 680, 330]),
+            node("打开个人资料菜单", DesktopControlKind::Button, [8, 636, 205, 668]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&chat);
+        assert_eq!(st, CodexDesktopState::LoggedIn { has_profile_menu: true, has_sidebar_toggle: false });
+        assert_eq!(act[action_slot(CodexDesktopAction::OpenProfileMenu)], Some(4));
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickCopyLoginLink)], None);
+
+        let menu = vec![
+            node("打开个人资料菜单", DesktopControlKind::Button, [8, 636, 205, 668]),
+            node("退出登录", DesktopControlKind::MenuItem, [20, 560, 180, 592]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&menu);
+        assert_eq!(st, CodexDesktopState::ProfileMenuOpen { has_sign_out: true });
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickSignOut)], Some(1));
+
+        let confirm = vec![
+            node("取消", DesktopControlKind::Button, [300, 400, 380, 434]),
+            node("退出登录", DesktopControlKind::Button, [390, 400, 480, 434]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&confirm);
+        assert_eq!(st, CodexDesktopState::ConfirmSignOutOpen);
+        assert_eq!(act[action_slot(CodexDesktopAction::ConfirmSignOut)], Some(1));
+
+        let logged_out = vec![
+            node("使用 ChatGPT 登录", DesktopControlKind::Button, [300, 360, 520, 404]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&logged_out);
+        assert_eq!(st, CodexDesktopState::LoggedOut { has_sign_in: true });
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickSignIn)], Some(0));
+
+        let waiting_zh = vec![
+            node("使用 ChatGPT 登录", DesktopControlKind::Button, [300, 360, 520, 404]),
+            node("复制登录链接", DesktopControlKind::Button, [300, 420, 520, 456]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&waiting_zh);
+        assert_eq!(st, CodexDesktopState::WaitingForBrowser { has_copy_link: true });
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickCopyLoginLink)], Some(1));
+
+        let waiting_en = vec![
+            node("Copy login link", DesktopControlKind::Hyperlink, [300, 420, 520, 456]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&waiting_en);
+        assert_eq!(st, CodexDesktopState::WaitingForBrowser { has_copy_link: true });
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickCopyLoginLink)], Some(0));
+
+        // Screenshot 2: Welcome back screen with remembered account + 使用其他账户 + 使用其他方式登录 + 注册
+        let welcome_back = vec![
+            node("使用其他账户", DesktopControlKind::Button, [300, 360, 520, 404]),
+            node("使用其他方式登录", DesktopControlKind::Button, [300, 412, 520, 456]),
+            node("注册", DesktopControlKind::Button, [300, 464, 520, 500]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&welcome_back);
+        assert_eq!(st, CodexDesktopState::LoggedOut { has_sign_in: true });
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickSignIn)], Some(0));
+
+        // Excluded alternative login / sign-up buttons alone must NOT match ClickSignIn
+        let other_only = vec![
+            node("使用其他方式登录", DesktopControlKind::Button, [300, 412, 520, 456]),
+            node("注册", DesktopControlKind::Button, [300, 464, 520, 500]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&other_only);
+        assert_eq!(st, CodexDesktopState::Loading);
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickSignIn)], None);
+
+        // Screenshot 1: Radix profile dropdown open (个人资料 menu item must NOT match OpenProfileMenu)
+        let dropdown_open = vec![
+            node("打开个人资料菜单", DesktopControlKind::Button, [8, 636, 205, 668]),
+            node("个人资料", DesktopControlKind::MenuItem, [16, 460, 190, 492]),
+            node("设置", DesktopControlKind::MenuItem, [16, 496, 190, 528]),
+            node("帮助", DesktopControlKind::MenuItem, [16, 532, 190, 564]),
+            node("退出登录", DesktopControlKind::MenuItem, [16, 568, 190, 600]),
+        ];
+        let (st, act) = classify_codex_desktop_snapshot(&dropdown_open);
+        assert_eq!(st, CodexDesktopState::ProfileMenuOpen { has_sign_out: true });
+        assert_eq!(act[action_slot(CodexDesktopAction::ClickSignOut)], Some(4));
+        assert_eq!(act[action_slot(CodexDesktopAction::OpenProfileMenu)], Some(0));
+
+        let bare_profile = vec![node("个人资料", DesktopControlKind::Button, [16, 460, 190, 492])];
+        let (st, act) = classify_codex_desktop_snapshot(&bare_profile);
+        assert_eq!(st, CodexDesktopState::Loading);
+        assert_eq!(act[action_slot(CodexDesktopAction::OpenProfileMenu)], None);
+    }
+
+    #[test]
+    fn desktop_window_filters_skip_ime_helpers_and_tiny_popups() {
+        for ignored in [
+            "IME",
+            "MSCTFIME UI",
+            "SoPY_Status",
+            "SoPY_Comp",
+            "class_SoPY_Menu",
+            "Sogou_TSF_UI",
+            "Chrome_WidgetWin_0",
+            "OwlElectron_NotifyIconHostWindow",
+            "tooltips_class32",
+        ] {
+            assert!(is_ignored_desktop_window_class(ignored), "expected ignore: {ignored}");
+        }
+        assert!(!is_ignored_desktop_window_class("Chrome_WidgetWin_1"));
+        assert!(!desktop_window_size_ok([1690, 612, 1925, 656], false));
+        assert!(desktop_window_size_ok([200, 211, 1648, 905], false));
+        assert!(desktop_window_size_ok([-32000, -32000, -31840, -31972], true));
+    }
+
+    #[test]
+    fn desktop_action_strategy_cycles_keyboard_and_invoke_without_mouse_sendinput() {
+        assert_eq!(
+            desktop_action_strategy(CodexDesktopAction::OpenProfileMenu, 0),
+            DesktopActionStrategy::FocusThenSendEnter
+        );
+        assert_eq!(
+            desktop_action_strategy(CodexDesktopAction::ClickSignOut, 1),
+            DesktopActionStrategy::InvokeThenPostEnter
+        );
+        assert_eq!(
+            desktop_action_strategy(CodexDesktopAction::ClickCopyLoginLink, 2),
+            DesktopActionStrategy::FocusThenPostKey
+        );
     }
 }

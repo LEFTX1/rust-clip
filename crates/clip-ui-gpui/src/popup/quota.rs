@@ -1381,7 +1381,7 @@ fn render_entry_action_bar(id_ix: usize, display_label: &str, entry: &AccountEnt
     let switch_btn = |stretch: bool| {
         let b = ui::btn(("q-switch", id_ix), 24., 7., theme.accent_soft, theme.pill_active, theme.border_accent, theme.accent)
             .gap(px(3.)).font_weight(gpui::FontWeight::SEMIBOLD)
-            .tooltip(tooltip("先在 ChatGPT Desktop 退出登录并复制 OpenAI 登录链接，再点此自动填表切号", theme))
+            .tooltip(tooltip("一键自动接管 Codex 退出登录、获取链接并在干净无痕窗完成切号（若已复制链接则直接开跑）", theme))
             .on_click(cx.listener(move |this, _, w, cx| this.start_codex_auto_switch(&switch_e, switch_lbl.clone(), w, cx)))
             .child(ui::ico("icons/sparkles.svg", 10.5, theme.accent)).child("切号");
         if stretch { b.flex_1().min_w_0() } else { b.flex_shrink_0() }

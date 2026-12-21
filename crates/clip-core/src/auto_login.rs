@@ -10,13 +10,18 @@ use crate::email_otp::{EmailOtpCode, EmailOtpPollOutcome, fetch_email_otp, is_sa
 use crate::engine::{CoreError, Result};
 use crate::quota_plugins::now_epoch_ms;
 use clip_win32::auto_login::{
-    LoginInputKind, LoginPageState, LoginProbe, close_login_page, focus_chatgpt_desktop,
-    focus_login_input, is_browser_window_alive, is_chatgpt_desktop_foreground,
-    is_login_window_completed, launch_inprivate_browser, probe_openai_login,
-    send_select_all_and_paste, submit_login_step_with_mode,
+    BrowserKind, CodexDesktopAction, CodexDesktopProbe, CodexDesktopState, LoginInputKind,
+    LoginPageState, LoginProbe, close_login_page, close_newly_opened_login_browsers,
+    find_inprivate_browser, focus_chatgpt_desktop, focus_login_browser, focus_login_input,
+    is_browser_window_alive, is_chatgpt_desktop_foreground, is_login_window_completed,
+    launch_inprivate_browser, perform_codex_desktop_action_with_attempt, probe_codex_desktop,
+    probe_openai_login, send_select_all_and_paste, snapshot_browser_hwnds,
+    submit_login_step_with_mode,
 };
+use clip_win32::ClipboardPayload;
 use clip_win32::clipboard::{
-    restore_if_unchanged, snapshot_clipboard_for_restore, write_plain_text,
+    read_clipboard_plain_text_raw, restore_if_unchanged, snapshot_clipboard_for_restore,
+    write_clipboard, write_plain_text,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -37,6 +42,17 @@ const TOTP_MIN_REMAINING_SECS: u64 = 5;
 const PRE_PASTE_JITTER_MS: (u64, u64) = (450, 1100);
 const PRE_SUBMIT_JITTER_MS: (u64, u64) = (350, 800);
 const POST_COMPLETE_DELAY_MS: u64 = 1_000;
+const DESKTOP_PREP_TIMEOUT_MS: i64 = 45_000;
+const DESKTOP_NOT_FOUND_TIMEOUT_MS: i64 = 3_000;
+const DESKTOP_ACTION_COOLDOWN_MS: i64 = 1_100;
+const DESKTOP_MAX_CLICKS_PER_ACTION: u8 = 3;
+const DESKTOP_SIGN_IN_SETTLE_MS: u64 = 700;
+const COPY_LINK_POLL_INTERVAL_MS: u64 = 150;
+const COPY_LINK_POLL_TIMEOUT_MS: i64 = 2_500;
+const FOCUS_LOGIN_INITIAL_DELAY_MS: u64 = 350;
+const FOCUS_LOGIN_WINDOW_MS: i64 = 15_000;
+const FOCUS_LOGIN_INTERVAL_MS: i64 = 600;
+const MAX_CLIPBOARD_URL_BYTES: usize = 256 * 1024;
 
 fn jitter_ms(min: u64, max: u64) -> u64 {
     if max <= min {
@@ -53,6 +69,7 @@ fn jitter_ms(min: u64, max: u64) -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoLoginStage {
+    PreparingDesktop,
     Launching,
     WaitingPage,
     FillingEmail,
@@ -84,7 +101,7 @@ pub struct AutoLoginStatus {
 
 #[derive(Clone)]
 pub struct AutoLoginRequest {
-    pub oauth_url: String,
+    pub oauth_url: Option<String>,
     pub account_label: String,
     pub email: String,
     pub password: String,
@@ -140,6 +157,15 @@ impl AutoLoginHandle {
 }
 
 trait LoginDriver: Send + Sync {
+    fn probe_codex_desktop(&self) -> CodexDesktopProbe;
+    fn perform_codex_desktop_action(&self, hwnd_raw: isize, action: CodexDesktopAction, attempt: u8) -> clip_win32::Result<()>;
+    fn snapshot_browser_hwnds(&self) -> Vec<isize>;
+    fn close_newly_opened_login_browsers(&self, before_hwnds: &[isize]) -> usize;
+    fn snapshot_clipboard(&self) -> Option<Vec<ClipboardPayload>>;
+    fn restore_clipboard(&self, payloads: Option<Vec<ClipboardPayload>>);
+    fn read_clipboard_text(&self) -> Option<String>;
+    fn launch_inprivate(&self, url: &str) -> clip_win32::Result<(BrowserKind, u32)>;
+    fn focus_login_browser(&self, before_hwnds: &[isize], preferred: Option<BrowserKind>) -> Option<isize>;
     fn probe(&self, target_pid: Option<u32>) -> LoginProbe;
     fn is_window_alive(&self, hwnd_raw: isize) -> bool;
     fn focus_input(&self, kind: LoginInputKind, target_pid: Option<u32>) -> clip_win32::Result<isize>;
@@ -160,6 +186,45 @@ trait LoginDriver: Send + Sync {
 struct LiveLoginDriver;
 
 impl LoginDriver for LiveLoginDriver {
+    fn probe_codex_desktop(&self) -> CodexDesktopProbe {
+        probe_codex_desktop()
+    }
+
+    fn perform_codex_desktop_action(&self, hwnd_raw: isize, action: CodexDesktopAction, attempt: u8) -> clip_win32::Result<()> {
+        perform_codex_desktop_action_with_attempt(hwnd_raw, action, attempt)
+    }
+
+    fn snapshot_browser_hwnds(&self) -> Vec<isize> {
+        snapshot_browser_hwnds()
+    }
+
+    fn close_newly_opened_login_browsers(&self, before_hwnds: &[isize]) -> usize {
+        close_newly_opened_login_browsers(before_hwnds)
+    }
+
+    fn snapshot_clipboard(&self) -> Option<Vec<ClipboardPayload>> {
+        snapshot_clipboard_for_restore()
+    }
+
+    fn restore_clipboard(&self, payloads: Option<Vec<ClipboardPayload>>) {
+        match payloads {
+            Some(pl) => { let _ = write_clipboard(&pl, true); }
+            None => { let _ = write_plain_text("", true); }
+        }
+    }
+
+    fn read_clipboard_text(&self) -> Option<String> {
+        read_clipboard_plain_text_raw(MAX_CLIPBOARD_URL_BYTES).ok().flatten()
+    }
+
+    fn launch_inprivate(&self, url: &str) -> clip_win32::Result<(BrowserKind, u32)> {
+        launch_inprivate_browser(url)
+    }
+
+    fn focus_login_browser(&self, before_hwnds: &[isize], preferred: Option<BrowserKind>) -> Option<isize> {
+        focus_login_browser(before_hwnds, preferred)
+    }
+
     fn probe(&self, target_pid: Option<u32>) -> LoginProbe {
         probe_openai_login(target_pid)
     }
@@ -394,10 +459,13 @@ fn finish_login(
     set_status(status, false, AutoLoginStage::Done, total_steps, "登录完成，已关闭登录页并唤起 ChatGPT Desktop", None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_auto_login_loop(
     req: AutoLoginRequest,
     driver: &dyn LoginDriver,
     target_pid: u32,
+    browser_kind: Option<BrowserKind>,
+    pre_inprivate_hwnds: &[isize],
     cancel: &AtomicBool,
     auto_submit: &AtomicBool,
     status: &Mutex<AutoLoginStatus>,
@@ -416,11 +484,25 @@ fn run_auto_login_loop(
     let mut filled_manual_step: Option<LoginInputKind> = None;
     let mut saw_auth_page = false;
     let mut browser_hwnd: Option<isize> = None;
+    let mut last_focus_try_ms: Option<i64> = None;
     let mut otp_baseline = OtpBaseline::default();
     let mut otp_started_ms: Option<i64> = None;
     let mut otp_last_poll_ms: Option<i64> = None;
     let mut otp_permanent_err = false;
     let mut pending_otp_code: Option<String> = None;
+
+    // Give a newly spawned InPrivate window a brief moment, then proactively pull focus forward.
+    if !pre_inprivate_hwnds.is_empty() || browser_kind.is_some() {
+        sleep_cancellable(driver, cancel, FOCUS_LOGIN_INITIAL_DELAY_MS);
+        if cancel.load(Ordering::Acquire) {
+            set_status(status, false, AutoLoginStage::Cancelled, current_step(status), "已停止自动切号", None);
+            return;
+        }
+        last_focus_try_ms = Some(driver.now_ms());
+        if let Some(hwnd) = driver.focus_login_browser(pre_inprivate_hwnds, browser_kind) {
+            browser_hwnd = Some(hwnd);
+        }
+    }
 
     let can_attempt = |idx: usize, now_ms: i64, att: &[u8; 4], last: &[Option<i64>; 4]| -> (bool, bool) {
         if att[idx] >= MAX_ATTEMPTS_PER_STEP {
@@ -494,6 +576,15 @@ fn run_auto_login_loop(
                 {
                     finish_login(driver, cancel, status, &mut pending_otp_code, Some(hwnd), total_steps);
                     return;
+                }
+                if !saw_auth_page
+                    && now_ms.saturating_sub(started_ms) < FOCUS_LOGIN_WINDOW_MS
+                    && last_focus_try_ms.is_none_or(|t| now_ms.saturating_sub(t) >= FOCUS_LOGIN_INTERVAL_MS)
+                {
+                    last_focus_try_ms = Some(now_ms);
+                    if let Some(hwnd) = driver.focus_login_browser(pre_inprivate_hwnds, browser_kind) {
+                        browser_hwnd = Some(hwnd);
+                    }
                 }
                 let msg = if saw_auth_page {
                     "请切回登录浏览器窗口以继续自动切号"
@@ -681,39 +772,319 @@ fn run_auto_login_loop(
     }
 }
 
-pub fn start_auto_login(req: AutoLoginRequest) -> Result<AutoLoginHandle> {
-    if !is_allowed_openai_oauth_url(&req.oauth_url) {
-        return Err(CoreError::Other("剪贴板中不是有效的 OpenAI 登录链接".into()));
+fn trim_clipboard_url(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>'))
+        .trim()
+        .to_string()
+}
+
+fn desktop_action_idx(action: CodexDesktopAction) -> usize {
+    match action {
+        CodexDesktopAction::OpenSidebar => 0,
+        CodexDesktopAction::OpenProfileMenu => 1,
+        CodexDesktopAction::ClickSignOut => 2,
+        CodexDesktopAction::ConfirmSignOut => 3,
+        CodexDesktopAction::ClickSignIn => 4,
+        CodexDesktopAction::ClickCopyLoginLink => 5,
     }
+}
+
+fn prepare_codex_oauth_url(
+    driver: &dyn LoginDriver,
+    cancel: &AtomicBool,
+    status: &Mutex<AutoLoginStatus>,
+) -> std::result::Result<Option<String>, String> {
+    let started_ms = driver.now_ms();
+    let initial_clip = driver.read_clipboard_text().map(|s| trim_clipboard_url(&s));
+    let mut last_seen_not_found: Option<i64> = None;
+    let mut clicks = [0u8; 6];
+    let mut last_click_ms: [Option<i64>; 6] = [None; 6];
+    let mut before_browsers = driver.snapshot_browser_hwnds();
+    let mut clicked_sign_in = false;
+
+    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在定位 Codex 桌面端并退出当前账号…", None);
+    let _ = driver.focus_desktop(false);
+
+    let can_click = |action: CodexDesktopAction, now_ms: i64, clicks: &[u8; 6], last: &[Option<i64>; 6]| -> (bool, bool) {
+        let i = desktop_action_idx(action);
+        let cooled = last[i].is_none_or(|t| now_ms.saturating_sub(t) >= DESKTOP_ACTION_COOLDOWN_MS);
+        if clicks[i] >= DESKTOP_MAX_CLICKS_PER_ACTION {
+            return (false, true);
+        }
+        (cooled, false)
+    };
+
+    let record_click = |action: CodexDesktopAction, now_ms: i64, clicks: &mut [u8; 6], last: &mut [Option<i64>; 6]| {
+        let i = desktop_action_idx(action);
+        clicks[i] = clicks[i].saturating_add(1);
+        last[i] = Some(now_ms);
+    };
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            set_status(status, false, AutoLoginStage::Cancelled, 0, "已停止自动切号", None);
+            return Ok(None);
+        }
+        let now_ms = driver.now_ms();
+        if now_ms.saturating_sub(started_ms) >= DESKTOP_PREP_TIMEOUT_MS {
+            return Err("自动准备 Codex 登录链接超时，请手动退出并复制链接后重试".into());
+        }
+
+        // Accept a newly copied valid OpenAI OAuth link only if it differs from the stale initial clipboard.
+        if clicked_sign_in
+            && let Some(raw) = driver.read_clipboard_text()
+        {
+            let cand = trim_clipboard_url(&raw);
+            if is_allowed_openai_oauth_url(&cand) && initial_clip.as_deref() != Some(cand.as_str()) {
+                let _ = driver.close_newly_opened_login_browsers(&before_browsers);
+                return Ok(Some(cand));
+            }
+        }
+
+        let probe = driver.probe_codex_desktop();
+        match probe.state {
+            CodexDesktopState::NotFound => {
+                let first_miss = *last_seen_not_found.get_or_insert(now_ms);
+                if now_ms.saturating_sub(first_miss) >= DESKTOP_NOT_FOUND_TIMEOUT_MS {
+                    return Err("未找到运行中的 Codex / ChatGPT 桌面端，请先打开后重试".into());
+                }
+                set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在定位 Codex / ChatGPT 桌面端…", None);
+            }
+            CodexDesktopState::Loading => {
+                last_seen_not_found = None;
+                set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在等待 Codex 桌面端加载…", None);
+            }
+            CodexDesktopState::LoggedIn { has_profile_menu: true, .. } => {
+                last_seen_not_found = None;
+                let (ready, exhausted) = can_click(CodexDesktopAction::OpenProfileMenu, now_ms, &clicks, &last_click_ms);
+                if exhausted {
+                    return Err("无法打开 Codex 个人资料菜单，请手动退出并复制登录链接".into());
+                }
+                if ready {
+                    let attempt = clicks[desktop_action_idx(CodexDesktopAction::OpenProfileMenu)];
+                    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在打开 Codex 个人资料菜单…", None);
+                    let _ = driver.perform_codex_desktop_action(probe.hwnd_raw, CodexDesktopAction::OpenProfileMenu, attempt);
+                    record_click(CodexDesktopAction::OpenProfileMenu, driver.now_ms(), &mut clicks, &mut last_click_ms);
+                }
+            }
+            CodexDesktopState::LoggedIn { has_profile_menu: false, has_sidebar_toggle: true } => {
+                last_seen_not_found = None;
+                let (ready, exhausted) = can_click(CodexDesktopAction::OpenSidebar, now_ms, &clicks, &last_click_ms);
+                if exhausted {
+                    return Err("无法展开 Codex 侧边栏，请手动打开菜单退出登录".into());
+                }
+                if ready {
+                    let attempt = clicks[desktop_action_idx(CodexDesktopAction::OpenSidebar)];
+                    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在展开 Codex 侧边栏…", None);
+                    let _ = driver.perform_codex_desktop_action(probe.hwnd_raw, CodexDesktopAction::OpenSidebar, attempt);
+                    record_click(CodexDesktopAction::OpenSidebar, driver.now_ms(), &mut clicks, &mut last_click_ms);
+                }
+            }
+            CodexDesktopState::LoggedIn { has_profile_menu: false, has_sidebar_toggle: false } => {
+                last_seen_not_found = None;
+                set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在等待 Codex 菜单控件就绪…", None);
+            }
+            CodexDesktopState::ProfileMenuOpen { has_sign_out: true } => {
+                last_seen_not_found = None;
+                let (ready, exhausted) = can_click(CodexDesktopAction::ClickSignOut, now_ms, &clicks, &last_click_ms);
+                if exhausted {
+                    return Err("无法点击退出登录，请在 Codex 手动退出后重试".into());
+                }
+                if ready {
+                    let attempt = clicks[desktop_action_idx(CodexDesktopAction::ClickSignOut)];
+                    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在退出当前 Codex 账号…", None);
+                    let _ = driver.perform_codex_desktop_action(probe.hwnd_raw, CodexDesktopAction::ClickSignOut, attempt);
+                    record_click(CodexDesktopAction::ClickSignOut, driver.now_ms(), &mut clicks, &mut last_click_ms);
+                }
+            }
+            CodexDesktopState::ProfileMenuOpen { has_sign_out: false } => {
+                last_seen_not_found = None;
+                set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在等待退出登录选项…", None);
+            }
+            CodexDesktopState::ConfirmSignOutOpen => {
+                last_seen_not_found = None;
+                let (ready, exhausted) = can_click(CodexDesktopAction::ConfirmSignOut, now_ms, &clicks, &last_click_ms);
+                if exhausted {
+                    return Err("无法确认退出登录，请在 Codex 手动确认".into());
+                }
+                if ready {
+                    let attempt = clicks[desktop_action_idx(CodexDesktopAction::ConfirmSignOut)];
+                    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在确认退出当前账号…", None);
+                    let _ = driver.perform_codex_desktop_action(probe.hwnd_raw, CodexDesktopAction::ConfirmSignOut, attempt);
+                    record_click(CodexDesktopAction::ConfirmSignOut, driver.now_ms(), &mut clicks, &mut last_click_ms);
+                }
+            }
+            CodexDesktopState::LoggedOut { has_sign_in: true } => {
+                last_seen_not_found = None;
+                let (ready, exhausted) = can_click(CodexDesktopAction::ClickSignIn, now_ms, &clicks, &last_click_ms);
+                if exhausted {
+                    return Err("无法点击登录按钮，请在 Codex 手动点击登录后重试".into());
+                }
+                if ready {
+                    let attempt = clicks[desktop_action_idx(CodexDesktopAction::ClickSignIn)];
+                    before_browsers = driver.snapshot_browser_hwnds();
+                    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在点击登录并获取授权链接…", None);
+                    let _ = driver.perform_codex_desktop_action(probe.hwnd_raw, CodexDesktopAction::ClickSignIn, attempt);
+                    clicked_sign_in = true;
+                    record_click(CodexDesktopAction::ClickSignIn, driver.now_ms(), &mut clicks, &mut last_click_ms);
+                    sleep_cancellable(driver, cancel, DESKTOP_SIGN_IN_SETTLE_MS);
+                    if cancel.load(Ordering::Acquire) {
+                        set_status(status, false, AutoLoginStage::Cancelled, 0, "已停止自动切号", None);
+                        return Ok(None);
+                    }
+                    let _ = driver.focus_desktop(false);
+                }
+            }
+            CodexDesktopState::LoggedOut { has_sign_in: false } => {
+                last_seen_not_found = None;
+                set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在等待 Codex 登录按钮就绪…", None);
+            }
+            CodexDesktopState::WaitingForBrowser { has_copy_link: true } => {
+                last_seen_not_found = None;
+                let (ready, exhausted) = can_click(CodexDesktopAction::ClickCopyLoginLink, now_ms, &clicks, &last_click_ms);
+                if exhausted {
+                    return Err("多次点击「复制登录链接」未获得有效链接，请手动复制后重试".into());
+                }
+                if ready {
+                    let attempt = clicks[desktop_action_idx(CodexDesktopAction::ClickCopyLoginLink)];
+                    let prev_clip = driver.snapshot_clipboard();
+                    set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在复制 Codex 登录链接…", None);
+                    let _ = driver.perform_codex_desktop_action(probe.hwnd_raw, CodexDesktopAction::ClickCopyLoginLink, attempt);
+                    record_click(CodexDesktopAction::ClickCopyLoginLink, driver.now_ms(), &mut clicks, &mut last_click_ms);
+
+                    let poll_start = driver.now_ms();
+                    let mut copied_url: Option<String> = None;
+                    while driver.now_ms().saturating_sub(poll_start) <= COPY_LINK_POLL_TIMEOUT_MS {
+                        if cancel.load(Ordering::Acquire) {
+                            driver.restore_clipboard(prev_clip);
+                            set_status(status, false, AutoLoginStage::Cancelled, 0, "已停止自动切号", None);
+                            return Ok(None);
+                        }
+                        if let Some(raw) = driver.read_clipboard_text() {
+                            let cand = trim_clipboard_url(&raw);
+                            if is_allowed_openai_oauth_url(&cand) {
+                                copied_url = Some(cand);
+                                break;
+                            }
+                        }
+                        sleep_cancellable(driver, cancel, COPY_LINK_POLL_INTERVAL_MS);
+                    }
+                    driver.restore_clipboard(prev_clip);
+                    if let Some(url) = copied_url {
+                        let _ = driver.close_newly_opened_login_browsers(&before_browsers);
+                        return Ok(Some(url));
+                    }
+                }
+            }
+            CodexDesktopState::WaitingForBrowser { has_copy_link: false } => {
+                last_seen_not_found = None;
+                set_status(status, true, AutoLoginStage::PreparingDesktop, 0, "正在等待「复制登录链接」按钮出现…", None);
+            }
+        }
+
+        sleep_cancellable(driver, cancel, POLL_INTERVAL_MS);
+    }
+}
+
+fn run_prepared_auto_login(
+    req: AutoLoginRequest,
+    driver: &dyn LoginDriver,
+    cancel: &AtomicBool,
+    auto_submit: &AtomicBool,
+    status: &Mutex<AutoLoginStatus>,
+) {
+    let url = match prepare_codex_oauth_url(driver, cancel, status) {
+        Ok(Some(u)) => u,
+        Ok(None) => return,
+        Err(msg) => {
+            set_status(status, false, AutoLoginStage::Failed, 0, msg, Some("desktop_prep_failed".into()));
+            return;
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        set_status(status, false, AutoLoginStage::Cancelled, 0, "已停止自动切号", None);
+        return;
+    }
+    let pre_inprivate_hwnds = driver.snapshot_browser_hwnds();
+    match driver.launch_inprivate(&url) {
+        Ok((browser_kind, pid)) => {
+            {
+                let mut s = status.lock();
+                s.browser = browser_kind.as_str().to_string();
+            }
+            set_status(
+                status, true, AutoLoginStage::Launching, 0,
+                format!("已打开{}，正在加载 OpenAI 登录页…", browser_kind.as_str()), None,
+            );
+            run_auto_login_loop(req, driver, pid, Some(browser_kind), &pre_inprivate_hwnds, cancel, auto_submit, status);
+        }
+        Err(e) => {
+            set_status(
+                status, false, AutoLoginStage::Failed, 0,
+                format!("启动无痕浏览器失败：{e}"), Some("launch_failed".into()),
+            );
+        }
+    }
+}
+
+pub fn start_auto_login(req: AutoLoginRequest) -> Result<AutoLoginHandle> {
     if req.email.trim().is_empty() || req.password.is_empty() {
         return Err(CoreError::Other("该账号缺少邮箱或密码，无法自动切号".into()));
     }
     let has_2fa = !req.totp_secret.trim().is_empty() || !req.email_otp_link.trim().is_empty();
     let total_steps = if has_2fa { 4 } else { 3 };
     let initial_auto_submit = req.auto_submit;
-    let (browser_kind, pid) = launch_inprivate_browser(&req.oauth_url)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let auto_submit = Arc::new(AtomicBool::new(initial_auto_submit));
-    let status = Arc::new(Mutex::new(AutoLoginStatus {
-        active: true,
-        stage: AutoLoginStage::Launching,
-        account_label: req.account_label.clone(),
-        browser: browser_kind.as_str().to_string(),
-        message: format!("已打开{}，正在加载 OpenAI 登录页…", browser_kind.as_str()),
-        step: 0,
-        total_steps,
-        auto_submit: initial_auto_submit,
-        error: None,
-    }));
-    let cancel_bg = Arc::clone(&cancel);
-    let auto_submit_bg = Arc::clone(&auto_submit);
-    let status_bg = Arc::clone(&status);
-    std::thread::Builder::new()
-        .name("rust-clip-auto-login".into())
-        .spawn(move || {
-            run_auto_login_loop(req, &LiveLoginDriver, pid, &cancel_bg, &auto_submit_bg, &status_bg);
-        })?;
-    Ok(AutoLoginHandle { cancel, auto_submit, status })
+
+    if let Some(url) = req.oauth_url.as_deref() {
+        if !is_allowed_openai_oauth_url(url) {
+            return Err(CoreError::Other("剪贴板中不是有效的 OpenAI 登录链接".into()));
+        }
+        let pre_inprivate_hwnds = snapshot_browser_hwnds();
+        let (browser_kind, pid) = launch_inprivate_browser(url)?;
+        let status = Arc::new(Mutex::new(AutoLoginStatus {
+            active: true,
+            stage: AutoLoginStage::Launching,
+            account_label: req.account_label.clone(),
+            browser: browser_kind.as_str().to_string(),
+            message: format!("已打开{}，正在加载 OpenAI 登录页…", browser_kind.as_str()),
+            step: 0,
+            total_steps,
+            auto_submit: initial_auto_submit,
+            error: None,
+        }));
+        let (cancel_bg, auto_submit_bg, status_bg) = (Arc::clone(&cancel), Arc::clone(&auto_submit), Arc::clone(&status));
+        std::thread::Builder::new()
+            .name("rust-clip-auto-login".into())
+            .spawn(move || {
+                run_auto_login_loop(req, &LiveLoginDriver, pid, Some(browser_kind), &pre_inprivate_hwnds, &cancel_bg, &auto_submit_bg, &status_bg);
+            })?;
+        Ok(AutoLoginHandle { cancel, auto_submit, status })
+    } else {
+        if find_inprivate_browser().is_none() {
+            return Err(CoreError::Other("未检测到 Edge 或 Chrome 浏览器，无法启动无痕切号".into()));
+        }
+        let status = Arc::new(Mutex::new(AutoLoginStatus {
+            active: true,
+            stage: AutoLoginStage::PreparingDesktop,
+            account_label: req.account_label.clone(),
+            browser: String::new(),
+            message: "正在定位 Codex 桌面端并退出当前账号…".into(),
+            step: 0,
+            total_steps,
+            auto_submit: initial_auto_submit,
+            error: None,
+        }));
+        let (cancel_bg, auto_submit_bg, status_bg) = (Arc::clone(&cancel), Arc::clone(&auto_submit), Arc::clone(&status));
+        std::thread::Builder::new()
+            .name("rust-clip-auto-login".into())
+            .spawn(move || {
+                run_prepared_auto_login(req, &LiveLoginDriver, &cancel_bg, &auto_submit_bg, &status_bg);
+            })?;
+        Ok(AutoLoginHandle { cancel, auto_submit, status })
+    }
 }
 
 #[cfg(test)]
@@ -725,6 +1096,17 @@ mod tests {
 
     struct FakeDriver {
         clock_ms: AtomicI64,
+        desktop_probes: Mutex<VecDeque<CodexDesktopState>>,
+        last_desktop_state: Mutex<CodexDesktopState>,
+        desktop_actions: Mutex<Vec<CodexDesktopAction>>,
+        clipboard_text: Mutex<Option<String>>,
+        clipboard_reads_after_copy: Mutex<VecDeque<Option<String>>>,
+        browser_snapshot: Mutex<Vec<isize>>,
+        closed_new_browsers: Mutex<Vec<Vec<isize>>>,
+        launched_urls: Mutex<Vec<String>>,
+        focus_browser_calls: Mutex<Vec<(Vec<isize>, Option<BrowserKind>)>>,
+        focus_browser_result: Mutex<Option<isize>>,
+        clipboard_restores: Mutex<usize>,
         probes: Mutex<VecDeque<LoginPageState>>,
         last_state: Mutex<LoginPageState>,
         pasted: Mutex<Vec<(LoginInputKind, String)>>,
@@ -745,6 +1127,17 @@ mod tests {
             let last = q.back().cloned().unwrap_or(LoginPageState::Completed { host: "chatgpt.com".into() });
             Self {
                 clock_ms: AtomicI64::new(100_000),
+                desktop_probes: Mutex::new(VecDeque::new()),
+                last_desktop_state: Mutex::new(CodexDesktopState::NotFound),
+                desktop_actions: Mutex::new(Vec::new()),
+                clipboard_text: Mutex::new(Some("USER_PREV".into())),
+                clipboard_reads_after_copy: Mutex::new(VecDeque::new()),
+                browser_snapshot: Mutex::new(vec![10]),
+                closed_new_browsers: Mutex::new(Vec::new()),
+                launched_urls: Mutex::new(Vec::new()),
+                focus_browser_calls: Mutex::new(Vec::new()),
+                focus_browser_result: Mutex::new(Some(42)),
+                clipboard_restores: Mutex::new(0),
                 probes: Mutex::new(q),
                 last_state: Mutex::new(last),
                 pasted: Mutex::new(Vec::new()),
@@ -762,9 +1155,65 @@ mod tests {
         fn submit_kinds(&self) -> Vec<LoginInputKind> {
             self.submits.lock().iter().map(|(k, _)| *k).collect()
         }
+        fn with_desktop_states(mut self, states: Vec<CodexDesktopState>) -> Self {
+            let q: VecDeque<_> = states.into_iter().collect();
+            if let Some(last) = q.back().cloned() {
+                *self.last_desktop_state.get_mut() = last;
+            }
+            *self.desktop_probes.get_mut() = q;
+            self
+        }
     }
 
     impl LoginDriver for FakeDriver {
+        fn probe_codex_desktop(&self) -> CodexDesktopProbe {
+            let state = self.desktop_probes.lock().pop_front().unwrap_or_else(|| self.last_desktop_state.lock().clone());
+            let hwnd_raw = if matches!(state, CodexDesktopState::NotFound) { 0 } else { 77 };
+            CodexDesktopProbe { hwnd_raw, state }
+        }
+        fn perform_codex_desktop_action(&self, _hwnd_raw: isize, action: CodexDesktopAction, _attempt: u8) -> clip_win32::Result<()> {
+            self.desktop_actions.lock().push(action);
+            self.events.lock().push(format!("desktop:{action:?}"));
+            if action == CodexDesktopAction::ClickCopyLoginLink
+                && let Some(next) = self.clipboard_reads_after_copy.lock().pop_front()
+            {
+                *self.clipboard_text.lock() = next;
+            }
+            Ok(())
+        }
+        fn snapshot_browser_hwnds(&self) -> Vec<isize> {
+            self.browser_snapshot.lock().clone()
+        }
+        fn close_newly_opened_login_browsers(&self, before_hwnds: &[isize]) -> usize {
+            self.closed_new_browsers.lock().push(before_hwnds.to_vec());
+            self.events.lock().push("close_new_browsers".into());
+            1
+        }
+        fn snapshot_clipboard(&self) -> Option<Vec<ClipboardPayload>> {
+            self.clipboard_text.lock().as_ref().map(|s| vec![ClipboardPayload {
+                kind: clip_win32::ClipboardFormatKind::PlainText,
+                bytes: s.as_bytes().to_vec(),
+            }])
+        }
+        fn restore_clipboard(&self, payloads: Option<Vec<ClipboardPayload>>) {
+            *self.clipboard_restores.lock() += 1;
+            *self.clipboard_text.lock() = payloads
+                .and_then(|mut v| v.pop())
+                .map(|p| String::from_utf8_lossy(&p.bytes).into_owned());
+        }
+        fn read_clipboard_text(&self) -> Option<String> {
+            self.clipboard_text.lock().clone()
+        }
+        fn launch_inprivate(&self, url: &str) -> clip_win32::Result<(BrowserKind, u32)> {
+            self.launched_urls.lock().push(url.to_string());
+            self.events.lock().push("launch_inprivate".into());
+            Ok((BrowserKind::Edge, 99))
+        }
+        fn focus_login_browser(&self, before_hwnds: &[isize], preferred: Option<BrowserKind>) -> Option<isize> {
+            self.focus_browser_calls.lock().push((before_hwnds.to_vec(), preferred));
+            self.events.lock().push("focus_login_browser".into());
+            *self.focus_browser_result.lock()
+        }
         fn probe(&self, pid: Option<u32>) -> LoginProbe {
             let state = self.probes.lock().pop_front().unwrap_or_else(|| self.last_state.lock().clone());
             LoginProbe {
@@ -833,7 +1282,7 @@ mod tests {
 
     fn base_req() -> AutoLoginRequest {
         AutoLoginRequest {
-            oauth_url: "https://auth.openai.com/authorize?client_id=test".into(),
+            oauth_url: Some("https://auth.openai.com/authorize?client_id=test".into()),
             account_label: "acct-1".into(),
             email: "user@example.com".into(),
             password: "s3cr3t-password!".into(),
@@ -841,6 +1290,16 @@ mod tests {
             email_otp_link: String::new(),
             auto_submit: true,
         }
+    }
+
+    fn run_test_loop(
+        req: AutoLoginRequest,
+        driver: &dyn LoginDriver,
+        cancel: &AtomicBool,
+        auto_submit: &AtomicBool,
+        status: &Mutex<AutoLoginStatus>,
+    ) {
+        run_auto_login_loop(req, driver, 99, None, &[], cancel, auto_submit, status);
     }
 
     fn init_status() -> Mutex<AutoLoginStatus> {
@@ -868,7 +1327,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         let st = status.lock().clone();
         assert_eq!(st.stage, AutoLoginStage::Done);
         assert!(!st.active);
@@ -896,7 +1355,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
         assert_eq!(driver.submit_kinds(), vec![LoginInputKind::Email]);
     }
@@ -909,7 +1368,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         let email_submits: Vec<_> = driver.submits.lock().iter().filter(|(k, _)| *k == LoginInputKind::Email).copied().collect();
         assert_eq!(email_submits, vec![
             (LoginInputKind::Email, true),
@@ -924,7 +1383,7 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Cancelled);
         assert!(!status.lock().active);
         assert!(driver.submits.lock().is_empty());
@@ -953,7 +1412,7 @@ mod tests {
         let status = init_status();
         let mut req = base_req();
         req.totp_secret.clear();
-        run_auto_login_loop(req, &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(req, &driver, &cancel, &auto_submit, &status);
         assert!(driver.submits.lock().is_empty());
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
     }
@@ -991,7 +1450,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(req, &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(req, &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
         assert_eq!(driver.submit_kinds(), vec![LoginInputKind::Password, LoginInputKind::EmailOtp]);
         let pasted = driver.pasted.lock();
@@ -1008,7 +1467,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         assert!(driver.submits.lock().is_empty());
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
     }
@@ -1028,7 +1487,7 @@ mod tests {
         let status = init_status();
         let mut req = base_req();
         req.auto_submit = false;
-        run_auto_login_loop(req, &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(req, &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
         assert!(driver.submits.lock().is_empty());
         assert_eq!(driver.pasted.lock().len(), 2);
@@ -1041,6 +1500,15 @@ mod tests {
             auto_submit: Arc<AtomicBool>,
         }
         impl LoginDriver for ToggleAfterEmailDriver {
+            fn probe_codex_desktop(&self) -> CodexDesktopProbe { self.inner.probe_codex_desktop() }
+            fn perform_codex_desktop_action(&self, h: isize, a: CodexDesktopAction, attempt: u8) -> clip_win32::Result<()> { self.inner.perform_codex_desktop_action(h, a, attempt) }
+            fn snapshot_browser_hwnds(&self) -> Vec<isize> { self.inner.snapshot_browser_hwnds() }
+            fn close_newly_opened_login_browsers(&self, b: &[isize]) -> usize { self.inner.close_newly_opened_login_browsers(b) }
+            fn snapshot_clipboard(&self) -> Option<Vec<ClipboardPayload>> { self.inner.snapshot_clipboard() }
+            fn restore_clipboard(&self, p: Option<Vec<ClipboardPayload>>) { self.inner.restore_clipboard(p); }
+            fn read_clipboard_text(&self) -> Option<String> { self.inner.read_clipboard_text() }
+            fn launch_inprivate(&self, u: &str) -> clip_win32::Result<(BrowserKind, u32)> { self.inner.launch_inprivate(u) }
+            fn focus_login_browser(&self, b: &[isize], p: Option<BrowserKind>) -> Option<isize> { self.inner.focus_login_browser(b, p) }
             fn probe(&self, pid: Option<u32>) -> LoginProbe { self.inner.probe(pid) }
             fn is_window_alive(&self, h: isize) -> bool { self.inner.is_window_alive(h) }
             fn focus_input(&self, k: LoginInputKind, p: Option<u32>) -> clip_win32::Result<isize> { self.inner.focus_input(k, p) }
@@ -1075,7 +1543,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
         assert_eq!(driver.inner.pasted.lock().len(), 2);
         assert_eq!(driver.inner.submit_kinds(), vec![LoginInputKind::Email]);
@@ -1092,7 +1560,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
         assert_eq!(driver.events.lock().as_slice(), &["close:42", "focus_desktop"]);
     }
@@ -1110,7 +1578,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &d1, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &d1, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Done);
         assert_eq!(d1.closed_hwnds.lock().len(), 1); // only closed on final Completed
 
@@ -1124,7 +1592,7 @@ mod tests {
         d2.desktop_foreground.store(false, Ordering::Relaxed);
         d2.login_window_completed.store(true, Ordering::Relaxed);
         let status2 = init_status();
-        run_auto_login_loop(base_req(), &d2, 99, &cancel, &auto_submit, &status2);
+        run_test_loop(base_req(), &d2, &cancel, &auto_submit, &status2);
         assert_eq!(status2.lock().stage, AutoLoginStage::Done);
         assert_eq!(d2.closed_hwnds.lock().len(), 1);
     }
@@ -1136,6 +1604,15 @@ mod tests {
             cancel: Arc<AtomicBool>,
         }
         impl LoginDriver for CancelOnDelayDriver {
+            fn probe_codex_desktop(&self) -> CodexDesktopProbe { self.inner.probe_codex_desktop() }
+            fn perform_codex_desktop_action(&self, h: isize, a: CodexDesktopAction, attempt: u8) -> clip_win32::Result<()> { self.inner.perform_codex_desktop_action(h, a, attempt) }
+            fn snapshot_browser_hwnds(&self) -> Vec<isize> { self.inner.snapshot_browser_hwnds() }
+            fn close_newly_opened_login_browsers(&self, b: &[isize]) -> usize { self.inner.close_newly_opened_login_browsers(b) }
+            fn snapshot_clipboard(&self) -> Option<Vec<ClipboardPayload>> { self.inner.snapshot_clipboard() }
+            fn restore_clipboard(&self, p: Option<Vec<ClipboardPayload>>) { self.inner.restore_clipboard(p); }
+            fn read_clipboard_text(&self) -> Option<String> { self.inner.read_clipboard_text() }
+            fn launch_inprivate(&self, u: &str) -> clip_win32::Result<(BrowserKind, u32)> { self.inner.launch_inprivate(u) }
+            fn focus_login_browser(&self, b: &[isize], p: Option<BrowserKind>) -> Option<isize> { self.inner.focus_login_browser(b, p) }
             fn probe(&self, pid: Option<u32>) -> LoginProbe { self.inner.probe(pid) }
             fn is_window_alive(&self, h: isize) -> bool { self.inner.is_window_alive(h) }
             fn focus_input(&self, k: LoginInputKind, p: Option<u32>) -> clip_win32::Result<isize> { self.inner.focus_input(k, p) }
@@ -1165,9 +1642,130 @@ mod tests {
         };
         let auto_submit = AtomicBool::new(true);
         let status = init_status();
-        run_auto_login_loop(base_req(), &driver, 99, &cancel, &auto_submit, &status);
+        run_test_loop(base_req(), &driver, &cancel, &auto_submit, &status);
         assert_eq!(status.lock().stage, AutoLoginStage::Cancelled);
         assert!(driver.inner.closed_hwnds.lock().is_empty());
         assert!(driver.inner.events.lock().is_empty());
+    }
+
+    #[test]
+    fn full_hands_free_codex_logout_copy_link_and_inprivate_login_flow() {
+        let driver = FakeDriver::new(vec![
+            LoginPageState::Email { has_next: true },
+            LoginPageState::Password { has_next: true },
+            LoginPageState::Totp { has_next: true },
+            LoginPageState::Completed { host: "chatgpt.com".into() },
+        ])
+        .with_desktop_states(vec![
+            CodexDesktopState::LoggedIn { has_profile_menu: true, has_sidebar_toggle: false },
+            CodexDesktopState::ProfileMenuOpen { has_sign_out: true },
+            CodexDesktopState::ConfirmSignOutOpen,
+            CodexDesktopState::LoggedOut { has_sign_in: true },
+            CodexDesktopState::WaitingForBrowser { has_copy_link: true },
+        ]);
+        let oauth = "https://chatgpt.com/codex/desktop-auth?authorize_url=https%3A%2F%2Fauth.openai.com%2Foauth%2Fauthorize";
+        driver.clipboard_reads_after_copy.lock().push_back(Some(oauth.into()));
+
+        let mut req = base_req();
+        req.oauth_url = None;
+        let cancel = AtomicBool::new(false);
+        let auto_submit = AtomicBool::new(true);
+        let status = init_status();
+        run_prepared_auto_login(req, &driver, &cancel, &auto_submit, &status);
+
+        assert_eq!(status.lock().stage, AutoLoginStage::Done);
+        assert_eq!(driver.desktop_actions.lock().as_slice(), &[
+            CodexDesktopAction::OpenProfileMenu,
+            CodexDesktopAction::ClickSignOut,
+            CodexDesktopAction::ConfirmSignOut,
+            CodexDesktopAction::ClickSignIn,
+            CodexDesktopAction::ClickCopyLoginLink,
+        ]);
+        assert_eq!(driver.launched_urls.lock().as_slice(), &[oauth]);
+        assert_eq!(driver.clipboard_text.lock().as_deref(), Some("USER_PREV"));
+        assert_eq!(driver.closed_new_browsers.lock().as_slice(), &[vec![10]]);
+        assert_eq!(driver.closed_hwnds.lock().as_slice(), &[42]);
+        let events = driver.events.lock().clone();
+        let pos = |needle: &str| events.iter().position(|e| e == needle).unwrap();
+        assert!(pos("close_new_browsers") < pos("launch_inprivate"));
+        assert!(pos("launch_inprivate") < pos("close:42"));
+    }
+
+    #[test]
+    fn preparing_desktop_already_on_copy_link_skips_logout_and_signin() {
+        let driver = FakeDriver::new(vec![LoginPageState::Completed { host: "chatgpt.com".into() }])
+            .with_desktop_states(vec![CodexDesktopState::WaitingForBrowser { has_copy_link: true }]);
+        let oauth = "https://auth.openai.com/authorize?client_id=test";
+        driver.clipboard_reads_after_copy.lock().push_back(Some(oauth.into()));
+
+        let mut req = base_req();
+        req.oauth_url = None;
+        let cancel = AtomicBool::new(false);
+        let auto_submit = AtomicBool::new(true);
+        let status = init_status();
+        run_prepared_auto_login(req, &driver, &cancel, &auto_submit, &status);
+
+        assert_eq!(status.lock().stage, AutoLoginStage::Done);
+        assert_eq!(driver.desktop_actions.lock().as_slice(), &[CodexDesktopAction::ClickCopyLoginLink]);
+        assert_eq!(driver.launched_urls.lock().as_slice(), &[oauth]);
+    }
+
+    #[test]
+    fn cancel_during_preparing_desktop_never_launches_browser() {
+        let driver = FakeDriver::new(vec![LoginPageState::Email { has_next: true }])
+            .with_desktop_states(vec![CodexDesktopState::LoggedIn { has_profile_menu: true, has_sidebar_toggle: false }]);
+        let mut req = base_req();
+        req.oauth_url = None;
+        let cancel = AtomicBool::new(true);
+        let auto_submit = AtomicBool::new(true);
+        let status = init_status();
+        run_prepared_auto_login(req, &driver, &cancel, &auto_submit, &status);
+
+        assert_eq!(status.lock().stage, AutoLoginStage::Cancelled);
+        assert!(!status.lock().active);
+        assert!(driver.launched_urls.lock().is_empty());
+        assert!(driver.desktop_actions.lock().is_empty());
+    }
+
+    #[test]
+    fn preparing_desktop_not_found_fails_with_clear_message() {
+        let driver = FakeDriver::new(vec![])
+            .with_desktop_states(vec![CodexDesktopState::NotFound]);
+        let mut req = base_req();
+        req.oauth_url = None;
+        let cancel = AtomicBool::new(false);
+        let auto_submit = AtomicBool::new(true);
+        let status = init_status();
+        run_prepared_auto_login(req, &driver, &cancel, &auto_submit, &status);
+
+        let st = status.lock().clone();
+        assert_eq!(st.stage, AutoLoginStage::Failed);
+        assert!(!st.active);
+        assert!(st.message.contains("未找到运行中的 Codex"));
+        assert!(driver.launched_urls.lock().is_empty());
+    }
+
+    #[test]
+    fn focuses_login_browser_initially_and_stops_stealing_focus_after_saw_auth_page() {
+        let driver = FakeDriver::new(vec![
+            LoginPageState::NotBrowser,
+            LoginPageState::NotBrowser,
+            LoginPageState::NotBrowser,
+            LoginPageState::Email { has_next: true },
+            LoginPageState::NotBrowser,
+            LoginPageState::NotBrowser,
+            LoginPageState::NotBrowser,
+            LoginPageState::Completed { host: "chatgpt.com".into() },
+        ]);
+        let cancel = AtomicBool::new(false);
+        let auto_submit = AtomicBool::new(true);
+        let status = init_status();
+        run_auto_login_loop(base_req(), &driver, 99, Some(BrowserKind::Edge), &[10], &cancel, &auto_submit, &status);
+
+        assert_eq!(status.lock().stage, AutoLoginStage::Done);
+        let calls = driver.focus_browser_calls.lock().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (vec![10], Some(BrowserKind::Edge)));
+        assert_eq!(calls[1], (vec![10], Some(BrowserKind::Edge)));
     }
 }
