@@ -13,6 +13,16 @@ All notable changes to **RustClip** are documented in this file.
 - **Check-for-Updates, Cloud Pull Self-Update & GitHub Release Workflow**: Added `clip-core/src/updater.rs`, `clip-ui-gpui/src/popup/updater.rs`, CLI commands (`rust-clip update check [--cached]` and `rust-clip update apply [--force] [--no-relaunch]`), and `.github/workflows/release.yml` (`rust-clip-windows-x86_64.exe`/`.zip` + `SHA256SUMS.txt`). Enforces strict `LEFTX1/rust-clip` HTTPS & redirect allowlists, mandatory pure-Rust FIPS 180-4 SHA-256 verification when `SHA256SUMS.txt` exists, PE `MZ` validation, atomic `.old` swap + startup cleanup, and safe git/source-zip rebuilds while strictly preserving `%LOCALAPPDATA%\rust-clip` data.
 - **Quota & Account Vault Visual Showcase**: Added isolated synthetic `quota_preview` example and Dark/Light screenshots (`docs/assets/preview-quota-dark.png`, `docs/assets/preview-quota-light.png`) in `README.md`.
 
+## [0.1.2] - 2026-12-24
+
+- 修复 Chrome 登录完成后仍留着标签页的问题。桌面端收到登录结果后，RustClip 会识别原生「打开 ChatGPT」提示，取消多余的提示并重新核对登录页。即使保存密码气泡还在，窗口标题也不会被误判为弹窗。程序不会替你保存密码或授予打开应用的权限。
+- 改进多标签窗口的关闭确认。只对目标标签发送一次关闭快捷键，并结合标签数量变化确认结果。
+- 改进邮箱验证码识别，支持更多邮件格式，并优化 Chrome、Edge 登录窗口的选择与定位。
+- 调整 Win + V 浮窗位置，优先在输入框和图片附件上方居中。没有聚焦输入框时跟随鼠标。
+- 设置页和命令行默认从 GitHub 正式版下载 Windows 程序并校验 SHA-256。普通用户无需安装 Rust 或 Cargo。
+
+Windows 10 / 11 x64 用户可下载 `rust-clip-windows-x86_64.zip` 解压运行，或下载独立的 `rust-clip-windows-x86_64.exe`。已有用户可在设置中检查更新。
+
 ## [0.1.1] - 2026-12-21
 
 - 切号时单独打开无痕登录窗口。遇到「打开 ChatGPT」提示时，请在浏览器中自行确认。程序会等待处理结果，再检查原登录页是否关闭。

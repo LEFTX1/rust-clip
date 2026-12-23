@@ -29,31 +29,36 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
     IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_SpinnerControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_RETURN,
-    IsWindowEnabled, VK_SPACE,
+    INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LCONTROL,
+    VK_RETURN, IsWindowEnabled, VK_SPACE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetForegroundWindow,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    BringWindowToTop, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor,
+    GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-const UIA_LOGIN_TIMEOUT: Duration = Duration::from_millis(250);
+const UIA_LOGIN_TIMEOUT: Duration = Duration::from_millis(750);
 const UIA_DESKTOP_TIMEOUT: Duration = Duration::from_millis(1200);
-const MAX_CHROME_SCAN_NODES: usize = 220;
-const MAX_CHROME_SCAN_DEPTH: usize = 14;
-const MAX_DOC_SCAN_NODES: usize = 250;
-const MAX_DOC_SCAN_DEPTH: usize = 20;
+const MAX_CHROME_SCAN_NODES: usize = 500;
+const MAX_CHROME_SCAN_DEPTH: usize = 18;
+const MAX_DOC_SCAN_NODES: usize = 400;
+const MAX_DOC_SCAN_DEPTH: usize = 32;
+const MAX_DOC_FINDALL_NODES: usize = 320;
+const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(45);
 const VK_A: u16 = 0x41;
 const VK_V: u16 = 0x56;
 const VK_W: u16 = 0x57;
@@ -69,6 +74,84 @@ impl BrowserKind {
         match self {
             Self::Edge => "Edge 无痕",
             Self::Chrome => "Chrome 无痕",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Edge => "Edge",
+            Self::Chrome => "Chrome",
+        }
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::Edge => "edge",
+            Self::Chrome => "chrome",
+        }
+    }
+
+    pub fn from_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "edge" | "msedge" => Some(Self::Edge),
+            "chrome" | "google" | "google chrome" => Some(Self::Chrome),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginBrowserMode {
+    /// Dedicated per-account persistent Chrome profile (keeps trusted-device cookies & session).
+    ChromeProfile,
+    /// Stateless Google Chrome Incognito window.
+    ChromeIncognito,
+    /// Stateless Microsoft Edge InPrivate window.
+    EdgeInPrivate,
+}
+
+impl LoginBrowserMode {
+    pub fn browser_kind(self) -> BrowserKind {
+        match self {
+            Self::ChromeProfile | Self::ChromeIncognito => BrowserKind::Chrome,
+            Self::EdgeInPrivate => BrowserKind::Edge,
+        }
+    }
+
+    pub fn is_persistent(self) -> bool {
+        matches!(self, Self::ChromeProfile)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChromeProfile => "Chrome 专属",
+            Self::ChromeIncognito => "Chrome 无痕",
+            Self::EdgeInPrivate => "Edge 无痕",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ChromeProfile => "专属",
+            Self::ChromeIncognito => "Chrome",
+            Self::EdgeInPrivate => "Edge",
+        }
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::ChromeProfile => "chrome_profile",
+            Self::ChromeIncognito => "chrome",
+            Self::EdgeInPrivate => "edge",
+        }
+    }
+
+    pub fn from_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chrome_profile" | "chrome-profile" | "profile" => Some(Self::ChromeProfile),
+            "chrome" | "google" | "google chrome" | "chrome_incognito" => Some(Self::ChromeIncognito),
+            "edge" | "msedge" | "edge_inprivate" => Some(Self::EdgeInPrivate),
+            _ => None,
         }
     }
 }
@@ -90,8 +173,16 @@ pub enum LoginPageState {
     Password { has_next: bool },
     Totp { has_next: bool },
     EmailOtp { has_next: bool },
+    /// Ambiguous verification code screen lacking explicit authenticator/email cues.
+    VerificationCode { has_next: bool },
     HumanCheck,
     ConsentOrWorkspace,
+    /// OpenAI returned `account_deactivated` / deleted account error page.
+    AccountDeactivated,
+    /// OpenAI returned a terminal Authentication Error page without inputs.
+    AuthError,
+    /// Post-login handoff page ("Open ChatGPT" / "Open Codex" / "You can close this tab").
+    AppHandoff { has_launch: bool },
     Completed { host: String },
     Unknown,
 }
@@ -275,10 +366,27 @@ fn classify_host_route(parsed: &ParsedAddressBar) -> Option<LoginPageState> {
     None
 }
 
+/// Locate a specific Chromium browser executable (Edge or Chrome).
+pub fn find_browser_kind(kind: BrowserKind) -> Option<PathBuf> {
+    let exe = match kind {
+        BrowserKind::Edge => "msedge.exe",
+        BrowserKind::Chrome => "chrome.exe",
+    };
+    find_browser_exe(exe, kind).map(|(_, path)| path)
+}
+
+/// Locate a local Chromium browser for InPrivate/Incognito launch, respecting an optional preference.
+pub fn find_inprivate_browser_preferred(preferred: Option<BrowserKind>) -> Option<(BrowserKind, PathBuf)> {
+    match preferred {
+        Some(kind) => find_browser_kind(kind).map(|p| (kind, p)),
+        None => find_browser_exe("msedge.exe", BrowserKind::Edge)
+            .or_else(|| find_browser_exe("chrome.exe", BrowserKind::Chrome)),
+    }
+}
+
 /// Locate a local Chromium browser for InPrivate/Incognito launch (Edge first, Chrome fallback).
 pub fn find_inprivate_browser() -> Option<(BrowserKind, PathBuf)> {
-    find_browser_exe("msedge.exe", BrowserKind::Edge)
-        .or_else(|| find_browser_exe("chrome.exe", BrowserKind::Chrome))
+    find_inprivate_browser_preferred(None)
 }
 
 fn find_browser_exe(exe_name: &str, kind: BrowserKind) -> Option<(BrowserKind, PathBuf)> {
@@ -342,18 +450,92 @@ fn read_reg_default_sz(root: HKEY, subkey: &str) -> Option<String> {
     }
 }
 
-/// Launch a clean InPrivate (Edge) or Incognito (Chrome) browser window with zero automation flags.
-pub fn launch_inprivate_browser(url: &str) -> Result<(BrowserKind, u32)> {
+fn pick_browser_profile_dir_in(user_data_dir: &Path) -> Option<String> {
+    if user_data_dir.join("Default").join("Preferences").is_file() {
+        return Some("Default".into());
+    }
+    let mut profiles: Vec<String> = std::fs::read_dir(user_data_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            (name.starts_with("Profile ") && e.path().join("Preferences").is_file()).then_some(name)
+        })
+        .collect();
+    profiles.sort();
+    profiles.into_iter().next()
+}
+
+fn find_existing_browser_profile_dir(kind: BrowserKind) -> Option<String> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let rel = match kind {
+        BrowserKind::Edge => r"Microsoft\Edge\User Data",
+        BrowserKind::Chrome => r"Google\Chrome\User Data",
+    };
+    pick_browser_profile_dir_in(&PathBuf::from(local).join(rel))
+}
+
+/// Launch a clean login browser window according to `mode`.
+/// - `ChromeProfile`: uses an isolated per-account `--user-data-dir` (zero automation flags)
+///   so trusted-device cookies & login session persist across switches.
+/// - `ChromeIncognito` / `EdgeInPrivate`: launches a stateless private window.
+pub fn launch_login_browser(
+    url: &str,
+    mode: LoginBrowserMode,
+    profile_dir: Option<&Path>,
+) -> Result<(BrowserKind, u32)> {
+    if !mode.is_persistent() {
+        return launch_inprivate_browser_preferred(url, Some(mode.browser_kind()));
+    }
     if !is_allowed_openai_oauth_url(url) {
         return Err(Win32Error::InvalidArg("仅允许打开 HTTPS 的 OpenAI 登录链接".into()));
     }
-    let (kind, exe) = find_inprivate_browser()
-        .ok_or_else(|| Win32Error::InvalidArg("未找到 Microsoft Edge 或 Google Chrome 浏览器".into()))?;
+    let dir = profile_dir.ok_or_else(|| Win32Error::InvalidArg("缺少账号专属浏览器配置目录".into()))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Win32Error::InvalidArg(format!("创建账号专属浏览器目录失败: {e}")))?;
+    let exe = find_browser_kind(BrowserKind::Chrome).ok_or_else(|| {
+        Win32Error::InvalidArg("未找到 Google Chrome 浏览器，请先安装或切换为 Edge 无痕".into())
+    })?;
+    let child = Command::new(exe)
+        .arg(format!("--user-data-dir={}", dir.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--new-window")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| Win32Error::InvalidArg(format!("启动 Chrome 专属窗口失败: {e}")))?;
+    Ok((BrowserKind::Chrome, child.id()))
+}
+
+/// Launch a clean InPrivate (Edge) or Incognito (Chrome) browser window with zero automation flags.
+pub fn launch_inprivate_browser(url: &str) -> Result<(BrowserKind, u32)> {
+    launch_inprivate_browser_preferred(url, None)
+}
+
+/// Launch a clean InPrivate/Incognito browser window, honoring an optional Edge/Chrome preference.
+pub fn launch_inprivate_browser_preferred(url: &str, preferred: Option<BrowserKind>) -> Result<(BrowserKind, u32)> {
+    if !is_allowed_openai_oauth_url(url) {
+        return Err(Win32Error::InvalidArg("仅允许打开 HTTPS 的 OpenAI 登录链接".into()));
+    }
+    let (kind, exe) = find_inprivate_browser_preferred(preferred).ok_or_else(|| match preferred {
+        Some(BrowserKind::Edge) => Win32Error::InvalidArg("未找到 Microsoft Edge 浏览器，请切换为 Chrome 无痕".into()),
+        Some(BrowserKind::Chrome) => Win32Error::InvalidArg("未找到 Google Chrome 浏览器，请切换为 Edge 无痕".into()),
+        None => Win32Error::InvalidArg("未找到 Microsoft Edge 或 Google Chrome 浏览器".into()),
+    })?;
     let flag = match kind {
         BrowserKind::Edge => "--inprivate",
         BrowserKind::Chrome => "--incognito",
     };
-    let child = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    // Bypass Chrome/Edge's multi-profile "Who's using Chrome?" startup picker so the Incognito window opens directly to `url`.
+    if let Some(profile_dir) = find_existing_browser_profile_dir(kind) {
+        cmd.arg(format!("--profile-directory={profile_dir}"));
+    }
+    let child = cmd
         .arg(flag)
         .arg("--new-window")
         .arg(url)
@@ -391,14 +573,71 @@ fn browser_info_for_hwnd(hwnd: HWND) -> Option<(u32, BrowserKind)> {
     Some((pid, kind))
 }
 
-/// Return `true` if `hwnd_raw` is a live, visible Edge or Chrome window.
+fn is_chromium_main_window_class(class_name: &str) -> bool {
+    class_name.trim().eq_ignore_ascii_case("Chrome_WidgetWin_1")
+}
+
+fn is_top_level_browser_window(hwnd: HWND) -> Option<(u32, BrowserKind)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        // Reject IME floating bars (e.g. Sogou `SoPY_Status` injected into chrome.exe),
+        // hidden Chromium helper windows (`Chrome_WidgetWin_0`), and tooltips.
+        if !is_chromium_main_window_class(&query_window_class(hwnd)) {
+            return None;
+        }
+        // Reject owned popups/bubbles (e.g. Chrome's "要保存密码吗？" Save Password bubble).
+        if GetWindow(hwnd, GW_OWNER).ok().is_some_and(|o| !o.0.is_null()) {
+            return None;
+        }
+        let is_iconic = IsIconic(hwnd).as_bool();
+        if !is_iconic {
+            let mut rc = RECT::default();
+            if !GetWindowRect(hwnd, &mut rc).is_ok()
+                || !desktop_window_size_ok([rc.left, rc.top, rc.right, rc.bottom], false)
+            {
+                return None;
+            }
+        }
+    }
+    browser_info_for_hwnd(hwnd)
+}
+
+fn resolve_top_level_browser_hwnd(hwnd: HWND) -> Option<(HWND, u32, BrowserKind)> {
+    if let Some((pid, kind)) = is_top_level_browser_window(hwnd) {
+        return Some((hwnd, pid, kind));
+    }
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // If foreground is an owned Chrome/Edge bubble (e.g. "要保存密码吗？"), walk up to its
+    // root top-level browser window so login probing & cleanup never lose the main window.
+    let candidates = unsafe {
+        [
+            GetWindow(hwnd, GW_OWNER).ok().filter(|h| !h.0.is_null()),
+            Some(GetAncestor(hwnd, GA_ROOTOWNER)).filter(|h| !h.0.is_null()),
+        ]
+    };
+    for cand in candidates.into_iter().flatten() {
+        if cand != hwnd
+            && let Some((pid, kind)) = is_top_level_browser_window(cand)
+        {
+            return Some((cand, pid, kind));
+        }
+    }
+    None
+}
+
+/// Return `true` if `hwnd_raw` is a live, visible top-level Edge or Chrome browser window.
 pub fn is_browser_window_alive(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
-    let hwnd = HWND(hwnd_raw as *mut _);
-    let valid = unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() };
-    valid && browser_info_for_hwnd(hwnd).is_some()
+    is_top_level_browser_window(HWND(hwnd_raw as *mut _)).is_some()
 }
 
 fn is_hwnd_foreground_or_same_root(target: HWND) -> bool {
@@ -484,10 +723,17 @@ struct ButtonSnap {
     automation_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionTarget {
+    Button(usize),
+    Link(usize),
+}
+
 #[derive(Debug, Clone, Default)]
 struct PageSnapshot {
     doc_title: String,
     texts: Vec<String>,
+    links: Vec<String>,
     inputs: Vec<InputSnap>,
     buttons: Vec<ButtonSnap>,
 }
@@ -496,97 +742,261 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
-fn classify_page_snapshot(snap: &PageSnapshot) -> (LoginPageState, Option<usize>, Option<usize>) {
-    let mut page_text_buf = String::with_capacity(256);
-    page_text_buf.push_str(&snap.doc_title.to_ascii_lowercase());
+fn is_otp_input_meta(meta: &str) -> bool {
+    if contains_any(
+        meta,
+        &[
+            "country code", "postal code", "zip code", "promo code", "referral code", "coupon code",
+            "国家代码", "地区代码", "邮政编码", "邀请码", "邀请代码", "优惠码", "优惠代码", "区号",
+        ],
+    ) {
+        return false;
+    }
+    contains_any(
+        meta,
+        &[
+            "one-time", "one time", "verification code", "enter code", "enter the code",
+            "login code", "log-in code", "sign-in code", "security code", "auth code",
+            "authentication code", "authenticator", "totp", "otp", "6-digit", "6 digit",
+            "passcode", "mfa", "2fa",
+            "验证码", "动态码", "动态口令", "一次性代码", "一次性密码", "验证代码",
+            "安全代码", "登录代码", "登录码", "口令", "6位代码", "6 位代码", "六位代码",
+            "输入代码", "代码",
+        ],
+    ) || meta.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == "code")
+}
+
+fn is_launch_app_control_name(name: &str) -> bool {
+    let raw = name.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "sign in", "log in", "login", "sign up", "signup", "download", "install",
+            "get the app", "learn more", "help", "cancel", "try again", "copy",
+            "登录", "注册", "下载", "安装", "获取应用", "了解更多", "帮助", "取消", "重试", "复制",
+        ],
+    ) {
+        return false;
+    }
+    let compact = lower.replace([' ', '\u{00a0}', '“', '”', '"', '\'', '「', '」', '《', '》'], "");
+    contains_any(
+        &compact,
+        &[
+            "openchatgpt",
+            "opencodex",
+            "launchchatgpt",
+            "launchcodex",
+            "returntochatgpt",
+            "returntocodex",
+            "backtochatgpt",
+            "backtocodex",
+            "openinchatgpt",
+            "openincodex",
+            "opendesktopapp",
+            "openinapp",
+            "openapp",
+            "打开chatgpt",
+            "打开codex",
+            "打开桌面端",
+            "打开桌面应用",
+            "打开应用程序",
+            "打开应用",
+            "在应用中打开",
+            "启动chatgpt",
+            "启动codex",
+            "唤起chatgpt",
+            "唤起codex",
+            "返回chatgpt",
+            "返回codex",
+            "回到chatgpt",
+            "回到codex",
+            "開啟chatgpt",
+            "開啟codex",
+            "開啟應用程式",
+            "開啟應用",
+        ],
+    )
+}
+
+#[cfg(test)]
+fn classify_page_snapshot(snap: &PageSnapshot) -> (LoginPageState, Option<usize>, Option<ActionTarget>) {
+    classify_page_snapshot_with_path(snap, "")
+}
+
+fn classify_page_snapshot_with_path(
+    snap: &PageSnapshot,
+    url_path: &str,
+) -> (LoginPageState, Option<usize>, Option<ActionTarget>) {
+    let mut primary_text = String::with_capacity(256);
+    primary_text.push_str(&snap.doc_title.to_ascii_lowercase());
     for t in &snap.texts {
-        page_text_buf.push(' ');
-        page_text_buf.push_str(&t.to_ascii_lowercase());
+        primary_text.push(' ');
+        primary_text.push_str(&t.to_ascii_lowercase());
+    }
+    let mut secondary_text = String::with_capacity(128);
+    for l in &snap.links {
+        secondary_text.push(' ');
+        secondary_text.push_str(&l.to_ascii_lowercase());
     }
     for b in &snap.buttons {
-        page_text_buf.push(' ');
-        page_text_buf.push_str(&b.name.to_ascii_lowercase());
+        secondary_text.push(' ');
+        secondary_text.push_str(&b.name.to_ascii_lowercase());
     }
-    // 1. HumanCheck ALWAYS takes highest priority (never focus, paste, or click).
-    const HUMAN_CHECK_MARKERS: &[&str] = &[
+    let full_text = format!("{primary_text}{secondary_text}");
+    let path_lower = url_path.to_ascii_lowercase();
+
+    // 1. Strict HumanCheck ALWAYS takes highest priority (never focus, paste, or click).
+    const STRICT_HUMAN_CHECK_MARKERS: &[&str] = &[
         "verify you are human",
         "cloudflare",
         "turnstile",
         "captcha",
         "recaptcha",
         "hcaptcha",
-        "security check",
         "just a moment",
         "请稍候",
         "验证您是真人",
         "确认您是真人",
         "人机验证",
-        "安全检查",
     ];
-    if contains_any(&page_text_buf, HUMAN_CHECK_MARKERS) {
+    if contains_any(&full_text, STRICT_HUMAN_CHECK_MARKERS) {
         return (LoginPageState::HumanCheck, None, None);
     }
 
-    // Primary submit button (explicitly excluding social SSO / secondary / back / resend controls).
+    // Primary submit button (explicitly excluding social SSO / secondary / alternate-method controls).
     let next_btn_idx = snap.buttons.iter().position(|b| {
         let label = format!("{} {}", b.name, b.automation_id).to_ascii_lowercase();
         let is_excluded = contains_any(
             &label,
             &[
                 "google", "apple", "microsoft", "sso", "passkey", "back", "cancel",
-                "forgot", "resend", "edit", "switch", "try another", "sign up", "create",
-                "返回", "取消", "忘记", "重发", "重新发送", "编辑", "切换", "注册", "其他方式",
+                "forgot", "resend", "edit", "switch", "try another", "another method",
+                "another way", "different method", "recovery", "authenticator", "help",
+                "sign up", "create",
+                "返回", "取消", "忘记", "重发", "重新发送", "编辑", "切换", "注册",
+                "其他方式", "其他验证", "其他方法", "验证器", "恢复代码", "备用码", "帮助",
             ],
         );
         !is_excluded
             && contains_any(
                 &label,
-                &["continue", "next", "log in", "sign in", "verify", "继续", "下一步", "登录", "验证"],
+                &[
+                    "continue", "next", "log in", "sign in", "verify", "submit", "confirm",
+                    "继续", "下一步", "登录", "验证", "提交", "确认",
+                ],
             )
     });
-    let has_next = next_btn_idx.is_some();
+    let next_target = next_btn_idx.map(ActionTarget::Button);
+    let has_next = next_target.is_some();
 
-    // 2. Password input.
-    if let Some(idx) = snap.inputs.iter().position(|inp| {
-        if inp.is_password {
-            return true;
-        }
-        let meta = format!("{} {} {}", inp.name, inp.automation_id, inp.help_text).to_ascii_lowercase();
-        contains_any(&meta, &["password", "密码"])
-    }) {
-        return (LoginPageState::Password { has_next }, Some(idx), next_btn_idx);
-    }
-
-    // 3. One-time code / 2FA TOTP / Email OTP.
+    // 2. Password input (explicitly excluding "One-time password" / "一次性密码" OTP fields).
     if let Some(idx) = snap.inputs.iter().position(|inp| {
         let meta = format!("{} {} {}", inp.name, inp.automation_id, inp.help_text).to_ascii_lowercase();
-        if contains_any(&meta, &["country code", "postal code", "zip code"]) {
+        if is_otp_input_meta(&meta) {
             return false;
         }
-        contains_any(
-            &meta,
-            &[
-                "one-time", "one time", "verification code", "enter code", "authenticator",
-                "totp", "otp", "6-digit", "6 digit", "验证码", "动态码", "一次性代码",
-            ],
-        ) || meta.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == "code")
+        inp.is_password || contains_any(&meta, &["password", "密码"])
     }) {
+        return (LoginPageState::Password { has_next }, Some(idx), next_target);
+    }
+
+    // 3. One-time code / 2FA TOTP / Email OTP (by input label, or unlabeled/6-box fallback on OTP page).
+    const OTP_PAGE_MARKERS: &[&str] = &[
+        "check your inbox", "check your email", "verification code", "one-time code",
+        "one-time password", "enter the code", "enter code", "6-digit", "6 digit",
+        "authenticator", "authentication app", "verification app", "verify your identity",
+        "two-factor", "two factor", "sent a code", "sent you a code", "temporary login code",
+        "检查您的收件箱", "查看您的收件箱", "检查收件箱", "收件箱", "输入代码", "输入验证码",
+        "一次性代码", "一次性密码", "验证码", "6 位代码", "6位代码", "验证您的身份",
+        "身份验证器", "身份验证应用", "验证应用", "一次性密码应用", "两步验证", "双重验证", "双因素",
+    ];
+    let path_is_email_otp = contains_any(
+        &path_lower,
+        &["email-verif", "email-otp", "email-challenge", "mfa-email", "verify-email"],
+    );
+    let path_is_totp = contains_any(
+        &path_lower,
+        &["mfa-otp", "totp", "authenticator", "two-factor"],
+    );
+
+    let labeled_otp_idx = snap.inputs.iter().position(|inp| {
+        let meta = format!("{} {} {}", inp.name, inp.automation_id, inp.help_text).to_ascii_lowercase();
+        is_otp_input_meta(&meta)
+    });
+    let is_email_or_pw_input = |inp: &InputSnap| {
+        let meta = format!("{} {} {}", inp.name, inp.automation_id, inp.help_text).to_ascii_lowercase();
+        inp.is_password || contains_any(&meta, &["email", "e-mail", "username", "password", "邮箱", "用户名", "密码"])
+    };
+    let unlabeled_otp_idx = if labeled_otp_idx.is_none()
+        && (path_is_email_otp || path_is_totp || contains_any(&primary_text, OTP_PAGE_MARKERS))
+        && (snap.inputs.len() == 1 || snap.inputs.len() == 6)
+        && snap.inputs.iter().all(|inp| !is_email_or_pw_input(inp))
+    {
+        Some(0)
+    } else {
+        None
+    };
+
+    if let Some(idx) = labeled_otp_idx.or(unlabeled_otp_idx) {
         let meta = format!(
             "{} {} {}",
             snap.inputs[idx].name, snap.inputs[idx].automation_id, snap.inputs[idx].help_text
         )
         .to_ascii_lowercase();
-        let totp_markers = &[
-            "authenticator", "totp", "verification app", "authenticator app",
-            "验证器", "身份验证器", "身份验证应用", "动态口令",
+        const TOTP_MARKERS: &[&str] = &[
+            "authenticator", "authenticator app", "authentication app", "verification app",
+            "one-time password app", "one-time password application", "otp app",
+            "totp", "two-factor", "two factor", "2-step", "2fa", "mfa", "recovery code",
+            "验证器", "身份验证器", "身份验证应用", "验证应用", "一次性密码应用",
+            "动态口令", "动态码", "两步验证", "双重验证", "双重身份验证", "双因素", "恢复代码", "备用码",
         ];
-        let is_totp = contains_any(&meta, totp_markers) || contains_any(&page_text_buf, totp_markers);
-        let state = if is_totp {
-            LoginPageState::Totp { has_next }
-        } else {
+        const EMAIL_OTP_MARKERS: &[&str] = &[
+            "check your inbox", "check your email", "sent to", "sent a code",
+            "sent a verification code", "sent you a code", "emailed", "email code",
+            "resend email", "your inbox", "your email", "temporary login code",
+            "检查您的收件箱", "查看您的收件箱", "检查收件箱", "检查邮箱", "查收邮件",
+            "收件箱", "重新发送电子邮件", "重新发送邮件", "重发邮件", "发送到", "发送至",
+            "已向", "邮箱验证码", "邮件中的", "电子邮件",
+        ];
+        let has_resend_email_btn = contains_any(
+            &secondary_text,
+            &["resend email", "重新发送电子邮件", "重新发送邮件", "重发邮件"],
+        );
+        let has_recovery_btn = contains_any(
+            &secondary_text,
+            &["recovery code", "恢复代码", "备用码"],
+        );
+        let meta_totp = contains_any(&meta, TOTP_MARKERS);
+        let primary_totp = meta_totp || path_is_totp || contains_any(&primary_text, TOTP_MARKERS);
+        let primary_email = path_is_email_otp
+            || contains_any(&meta, EMAIL_OTP_MARKERS)
+            || contains_any(&primary_text, EMAIL_OTP_MARKERS);
+
+        let state = if (primary_email || has_resend_email_btn) && !primary_totp {
             LoginPageState::EmailOtp { has_next }
+        } else if (primary_totp || has_recovery_btn) && !primary_email && !has_resend_email_btn {
+            LoginPageState::Totp { has_next }
+        } else if primary_email && primary_totp {
+            if has_resend_email_btn || path_is_email_otp {
+                LoginPageState::EmailOtp { has_next }
+            } else if has_recovery_btn || path_is_totp || meta_totp {
+                LoginPageState::Totp { has_next }
+            } else {
+                LoginPageState::EmailOtp { has_next }
+            }
+        } else {
+            LoginPageState::VerificationCode { has_next }
         };
-        return (state, Some(idx), next_btn_idx);
+        return (state, Some(idx), next_target);
+    }
+
+    // Soft security-check markers only pause when no verification-code input is present.
+    if contains_any(&full_text, &["security check", "安全检查"]) {
+        return (LoginPageState::HumanCheck, None, None);
     }
 
     // 4. Email input.
@@ -594,34 +1004,124 @@ fn classify_page_snapshot(snap: &PageSnapshot) -> (LoginPageState, Option<usize>
         let meta = format!("{} {} {}", inp.name, inp.automation_id, inp.help_text).to_ascii_lowercase();
         contains_any(&meta, &["email", "e-mail", "email address", "username", "邮箱", "用户名", "账号"])
     }) {
-        return (LoginPageState::Email { has_next }, Some(idx), next_btn_idx);
+        return (LoginPageState::Email { has_next }, Some(idx), next_target);
     }
     if snap.inputs.len() == 1
         && contains_any(
-            &page_text_buf,
+            &full_text,
             &["enter your email", "log in or sign up", "email address", "输入电子邮件", "邮箱地址"],
         )
     {
-        return (LoginPageState::Email { has_next }, Some(0), next_btn_idx);
+        return (LoginPageState::Email { has_next }, Some(0), next_target);
     }
 
-    // 5. Workspace selection or OAuth consent screen.
+    // 5. Terminal OpenAI authentication error / deactivated account screens (no form inputs).
+    if snap.inputs.is_empty() {
+        const DEACTIVATED_MARKERS: &[&str] = &[
+            "account_deactivated",
+            "deleted or deactivated",
+            "account has been deactivated",
+            "account was deactivated",
+            "your account has been disabled",
+            "account_disabled",
+            "user_disabled",
+            "帐户已被删除或停用",
+            "账号已被删除或停用",
+            "账号已停用",
+            "账户已停用",
+        ];
+        if contains_any(&primary_text, DEACTIVATED_MARKERS) {
+            return (LoginPageState::AccountDeactivated, None, None);
+        }
+        if contains_any(&primary_text, &["authentication error", "身份验证错误"])
+            && (contains_any(&full_text, &["copy diagnostics", "try again", "request_id", "error_code", "重试"]))
+        {
+            return (LoginPageState::AuthError, None, None);
+        }
+    }
+
+    // 6. Post-login desktop app handoff page ("Open ChatGPT" / "Open Codex" / "You can close this tab").
+    if snap.inputs.is_empty() {
+        let launch_target = snap
+            .buttons
+            .iter()
+            .position(|b| is_launch_app_control_name(&b.name))
+            .map(ActionTarget::Button)
+            .or_else(|| {
+                snap.links
+                    .iter()
+                    .position(|l| is_launch_app_control_name(l))
+                    .map(ActionTarget::Link)
+            });
+        if let Some(target) = launch_target {
+            return (LoginPageState::AppHandoff { has_launch: true }, None, Some(target));
+        }
+        const HANDOFF_DONE_MARKERS: &[&str] = &[
+            "you can close this tab",
+            "you may close this tab",
+            "you can now close this tab",
+            "you can close this window",
+            "you may close this window",
+            "safe to close this tab",
+            "safe to close this window",
+            "close this tab",
+            "close this window",
+            "signed in to codex",
+            "signed in to chatgpt",
+            "authentication complete",
+            "authentication successful",
+            "login successful",
+            "logged in successfully",
+            "you're all set",
+            "you are all set",
+            "redirecting to chatgpt",
+            "redirecting to codex",
+            "opening chatgpt",
+            "opening codex",
+            "returning to chatgpt",
+            "returning to codex",
+            "您可以关闭此标签页",
+            "可以关闭此标签页",
+            "可以关闭此页面",
+            "您可以关闭此页面",
+            "可以关闭此窗口",
+            "您可以关闭此窗口",
+            "关闭此标签页",
+            "关闭此窗口",
+            "登录成功",
+            "授权成功",
+            "认证成功",
+            "正在打开 chatgpt",
+            "正在打开chatgpt",
+            "正在打开 codex",
+            "正在打开codex",
+            "正在返回 chatgpt",
+            "正在返回chatgpt",
+            "正在返回 codex",
+            "正在返回codex",
+        ];
+        if contains_any(&primary_text, HANDOFF_DONE_MARKERS) {
+            return (LoginPageState::AppHandoff { has_launch: false }, None, None);
+        }
+    }
+
+    // 7. Workspace selection or OAuth consent screen.
     if snap.inputs.is_empty()
         && contains_any(
-            &page_text_buf,
+            &full_text,
             &[
                 "workspace", "authorize", "allow access", "consent",
                 "choose a workspace", "select a workspace", "工作区", "授权",
             ],
         )
     {
-        return (LoginPageState::ConsentOrWorkspace, None, next_btn_idx);
+        return (LoginPageState::ConsentOrWorkspace, None, next_target);
     }
 
-    if snap.inputs.is_empty() && snap.buttons.is_empty() && snap.texts.is_empty() && snap.doc_title.trim().is_empty() {
+    if snap.inputs.is_empty() && snap.buttons.is_empty() && snap.texts.is_empty() && snap.links.is_empty() && snap.doc_title.trim().is_empty() {
         (LoginPageState::Loading, None, None)
     } else {
-        (LoginPageState::Unknown, None, next_btn_idx)
+        (LoginPageState::Unknown, None, next_target)
     }
 }
 
@@ -632,6 +1132,7 @@ fn state_matches_input_kind(state: &LoginPageState, kind: LoginInputKind) -> boo
             | (LoginPageState::Password { .. }, LoginInputKind::Password)
             | (LoginPageState::Totp { .. }, LoginInputKind::Totp)
             | (LoginPageState::EmailOtp { .. }, LoginInputKind::EmailOtp)
+            | (LoginPageState::VerificationCode { .. }, LoginInputKind::Totp | LoginInputKind::EmailOtp)
     )
 }
 
@@ -648,17 +1149,42 @@ struct ChromeCloseInfo {
     tab_count: usize,
     handoff_prompt: bool,
     named_address: bool,
+    dismiss_requested: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginCleanup {
-    Gone, Prompt, Unavailable, OtherPage(usize), Ready, WindowRequested, TabRequested(usize),
+    Gone, Prompt, PromptDismissRequested, Unavailable, OtherPage(usize), Ready, WindowRequested, TabRequested(usize),
 }
 
 fn is_open_app_prompt(name: &str) -> bool {
-    let label = name.trim().to_ascii_lowercase().replace([' ', '“', '”', '"', '「', '」'], "");
-    ["openchatgpt", "opencodex", "打开chatgpt", "打开codex", "開啟chatgpt", "開啟codex"]
-        .iter().any(|prefix| label.starts_with(prefix))
+    let label = name
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '\u{00a0}', '“', '”', '"', '\'', '「', '」', '《', '》', '？', '?'], "");
+    [
+        "openchatgpt",
+        "opencodex",
+        "打开chatgpt",
+        "打开codex",
+        "要打开chatgpt",
+        "要打开codex",
+        "開啟chatgpt",
+        "開啟codex",
+        "要開啟chatgpt",
+        "要開啟codex",
+    ]
+    .iter()
+    .any(|prefix| label.starts_with(prefix))
+        || label.contains("wantstoopenthisapplication")
+        || label.contains("想打开此应用")
+        || label.contains("想要打开此应用")
+        || label.contains("想要開啟這個應用程式")
+        || label.contains("正在尝试打开chatgpt")
+        || label.contains("正在尝试打开codex")
+        || label.contains("打开此类链接")
+        || label.contains("開啟這類連結")
+        || (label.contains("alwaysallow") && label.contains("associatedapp"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,7 +1245,8 @@ enum UiaRequest {
     Probe { target_pid: Option<u32>, reply: Sender<LoginProbe> },
     Focus { kind: LoginInputKind, target_pid: Option<u32>, reply: Sender<Result<isize>> },
     Submit { kind: LoginInputKind, target_pid: Option<u32>, hwnd_raw: isize, prefer_enter: bool, reply: Sender<Result<()>> },
-    InspectWindowForClose { hwnd_raw: isize, reply: Sender<Option<ChromeCloseInfo>> },
+    InvokeHandoff { target_pid: Option<u32>, hwnd_raw: isize, reply: Sender<Result<()>> },
+    InspectWindowForClose { hwnd_raw: isize, dismiss: bool, reply: Sender<Option<ChromeCloseInfo>> },
     ProbeCodexDesktop { hwnd_raw: isize, reply: Sender<CodexDesktopState> },
     PrepareCodexDesktopAction {
         hwnd_raw: isize,
@@ -762,22 +1289,42 @@ fn uia_login_worker() -> &'static Sender<UiaRequest> {
                 let c_or1 = a.CreateOrCondition(&c_btn, &c_menu).ok()?;
                 a.CreateOrCondition(&c_or1, &c_link).ok()
             });
+            let doc_cond: Option<IUIAutomationCondition> = automation.as_ref().and_then(|a| {
+                let ct = |id: UIA_CONTROLTYPE_ID| {
+                    a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0)).ok()
+                };
+                let c_edit = ct(UIA_EditControlTypeId)?;
+                let c_combo = ct(UIA_ComboBoxControlTypeId)?;
+                let c_spin = ct(UIA_SpinnerControlTypeId)?;
+                let c_btn = ct(UIA_ButtonControlTypeId)?;
+                let c_txt = ct(UIA_TextControlTypeId)?;
+                let c_link = ct(UIA_HyperlinkControlTypeId)?;
+                let o1 = a.CreateOrCondition(&c_edit, &c_combo).ok()?;
+                let o2 = a.CreateOrCondition(&o1, &c_spin).ok()?;
+                let o3 = a.CreateOrCondition(&o2, &c_btn).ok()?;
+                let o4 = a.CreateOrCondition(&o3, &c_txt).ok()?;
+                a.CreateOrCondition(&o4, &c_link).ok()
+            });
             while let Ok(req) = req_rx.recv() {
                 match req {
                     UiaRequest::Probe { target_pid, reply } => {
-                        let out = handle_probe(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), target_pid);
+                        let out = handle_probe(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), doc_cond.as_ref(), target_pid);
                         let _ = reply.send(out);
                     }
                     UiaRequest::Focus { kind, target_pid, reply } => {
-                        let out = handle_focus(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), kind, target_pid);
+                        let out = handle_focus(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), doc_cond.as_ref(), kind, target_pid);
                         let _ = reply.send(out);
                     }
                     UiaRequest::Submit { kind, target_pid, hwnd_raw, prefer_enter, reply } => {
-                        let out = handle_submit(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), kind, target_pid, hwnd_raw, prefer_enter);
+                        let out = handle_submit(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), doc_cond.as_ref(), kind, target_pid, hwnd_raw, prefer_enter);
                         let _ = reply.send(out);
                     }
-                    UiaRequest::InspectWindowForClose { hwnd_raw, reply } => {
-                        let out = handle_inspect_window_for_close(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), hwnd_raw);
+                    UiaRequest::InvokeHandoff { target_pid, hwnd_raw, reply } => {
+                        let out = handle_invoke_handoff(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), doc_cond.as_ref(), target_pid, hwnd_raw);
+                        let _ = reply.send(out);
+                    }
+                    UiaRequest::InspectWindowForClose { hwnd_raw, dismiss, reply } => {
+                        let out = handle_inspect_window_for_close(automation.as_ref(), walker.as_ref(), cache_req.as_ref(), hwnd_raw, dismiss);
                         let _ = reply.send(out);
                     }
                     UiaRequest::ProbeCodexDesktop { hwnd_raw, reply } => {
@@ -797,6 +1344,7 @@ fn uia_login_worker() -> &'static Sender<UiaRequest> {
                     }
                 }
             }
+            drop(doc_cond);
             drop(desktop_cond);
             drop(cache_req);
             drop(walker);
@@ -826,9 +1374,12 @@ pub fn focus_login_input(kind: LoginInputKind, target_pid: Option<u32>) -> Resul
     uia_login_worker()
         .try_send(UiaRequest::Focus { kind, target_pid, reply: reply_tx })
         .map_err(|_| Win32Error::InvalidArg("登录检测线程繁忙，请稍候".into()))?;
-    reply_rx
+    let hwnd = reply_rx
         .recv_timeout(UIA_LOGIN_TIMEOUT)
-        .map_err(|_| Win32Error::InvalidArg("定位登录输入框超时".into()))?
+        .map_err(|_| Win32Error::InvalidArg("定位登录输入框超时".into()))??;
+    // Allow Chromium's renderer process to finish applying async UIA SetFocus() before Ctrl+A/V.
+    thread::sleep(FOCUS_SETTLE_DELAY);
+    Ok(hwnd)
 }
 
 /// Re-verify the auth page and submit the step (`Enter`-first by default for natural human input).
@@ -847,17 +1398,27 @@ pub fn submit_login_step_with_mode(kind: LoginInputKind, target_pid: Option<u32>
         .map_err(|_| Win32Error::InvalidArg("提交登录步骤超时".into()))?
 }
 
+/// Invoke an in-page "Open ChatGPT" / "Open Codex" button or hyperlink inside the web Document
+/// (never interacts with browser-chrome protocol permission dialogs).
+pub fn invoke_handoff_launch(target_pid: Option<u32>, hwnd_raw: isize) -> Result<()> {
+    let (reply_tx, reply_rx) = bounded(1);
+    uia_login_worker()
+        .try_send(UiaRequest::InvokeHandoff { target_pid, hwnd_raw, reply: reply_tx })
+        .map_err(|_| Win32Error::InvalidArg("登录检测线程繁忙，请稍候".into()))?;
+    reply_rx
+        .recv_timeout(UIA_LOGIN_TIMEOUT)
+        .map_err(|_| Win32Error::InvalidArg("自动点击唤起 ChatGPT 超时".into()))?
+}
+
 fn foreground_browser(target_pid: Option<u32>) -> Option<(HWND, u32, BrowserKind)> {
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
         return None;
     }
-    let (pid, kind) = browser_info_for_hwnd(fg)?;
-    // If target_pid is alive and happens to equal fg pid, it matches directly.
-    // Chromium commonly delegates `--inprivate` launches to an existing browser process,
-    // so any foreground Edge/Chrome window is accepted; host verification enforces safety.
+    // Chromium commonly delegates launches to an existing browser process, and owned bubbles
+    // (such as "要保存密码吗？") can momentarily take foreground; resolve up to the main browser HWND.
     let _ = target_pid;
-    Some((fg, pid, kind))
+    resolve_top_level_browser_hwnd(fg)
 }
 
 struct ScannedAuthPage {
@@ -922,8 +1483,10 @@ fn is_address_bar_name(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     l.contains("address and search bar")
         || l.contains("search or enter web address")
+        || l == "address bar"
         || name.contains("地址和搜索栏")
         || name.contains("搜索或输入")
+        || name == "地址栏"
 }
 
 unsafe fn scan_browser_chrome(
@@ -937,7 +1500,7 @@ unsafe fn scan_browser_chrome(
         let mut visited = 0usize;
         let mut addr_value: Option<String> = None;
         let mut fallback_addr: Option<String> = None;
-        let mut doc_el: Option<IUIAutomationElement> = None;
+        let mut docs: Vec<(IUIAutomationElement, i64)> = Vec::new();
 
         while let Some((el, depth)) = queue.pop_front() {
             visited += 1;
@@ -946,10 +1509,19 @@ unsafe fn scan_browser_chrome(
             }
             let ct = el_control_type(&el);
             if ct == Some(UIA_DocumentControlTypeId) {
-                if !el_is_offscreen(&el) && doc_el.is_none() {
-                    doc_el = Some(el);
+                if !el_is_offscreen(&el) {
+                    let area = el_bounding_rect(&el).map_or(0, |rc| {
+                        i64::from((rc.right - rc.left).max(0)) * i64::from((rc.bottom - rc.top).max(0))
+                    });
+                    docs.push((el, area));
                 }
                 // Do not descend into web Document while scanning browser chrome.
+                continue;
+            }
+            if ct == Some(UIA_TabItemControlTypeId)
+                || ct == Some(UIA_MenuItemControlTypeId)
+                || ct == Some(UIA_ButtonControlTypeId)
+            {
                 continue;
             }
             if ct == Some(UIA_EditControlTypeId) && addr_value.is_none() {
@@ -965,9 +1537,6 @@ unsafe fn scan_browser_chrome(
                     fallback_addr = Some(v);
                 }
             }
-            if addr_value.is_some() && doc_el.is_some() {
-                break;
-            }
             if depth >= MAX_CHROME_SCAN_DEPTH {
                 continue;
             }
@@ -977,19 +1546,106 @@ unsafe fn scan_browser_chrome(
                 queue.push_back((c, depth + 1));
             }
         }
-        (addr_value.or(fallback_addr), doc_el)
+        let addr = addr_value.or(fallback_addr);
+        let target_host = addr
+            .as_deref()
+            .and_then(extract_host_from_address_bar)
+            .map(|p| p.host);
+        let doc_el = if docs.len() <= 1 {
+            docs.into_iter().next().map(|(el, _)| el)
+        } else {
+            docs.into_iter()
+                .max_by_key(|(el, area)| {
+                    let host_match = target_host.as_deref().is_some_and(|want| {
+                        el_value(el)
+                            .as_deref()
+                            .and_then(extract_host_from_address_bar)
+                            .is_some_and(|p| p.host == want)
+                    });
+                    (host_match, *area)
+                })
+                .map(|(el, _)| el)
+        };
+        (addr, doc_el)
+    }
+}
+
+unsafe fn push_doc_element(
+    el: &IUIAutomationElement,
+    snap: &mut PageSnapshot,
+    input_els: &mut Vec<IUIAutomationElement>,
+    button_els: &mut Vec<IUIAutomationElement>,
+    link_els: &mut Vec<IUIAutomationElement>,
+) {
+    unsafe {
+        if el_is_offscreen(el) {
+            return;
+        }
+        let enabled = el_is_enabled(el);
+        let ct = el_control_type(el);
+        if (ct == Some(UIA_EditControlTypeId)
+            || ct == Some(UIA_ComboBoxControlTypeId)
+            || ct == Some(UIA_SpinnerControlTypeId))
+            && enabled
+        {
+            snap.inputs.push(InputSnap {
+                name: el_name(el),
+                automation_id: el_automation_id(el),
+                help_text: el_help_text(el),
+                is_password: el_is_password(el),
+            });
+            input_els.push(el.clone());
+        } else if ct == Some(UIA_ButtonControlTypeId) && enabled {
+            snap.buttons.push(ButtonSnap {
+                name: el_name(el),
+                automation_id: el_automation_id(el),
+            });
+            button_els.push(el.clone());
+        } else if ct == Some(UIA_TextControlTypeId) {
+            let name = el_name(el);
+            if !name.trim().is_empty() && snap.texts.len() < 80 {
+                snap.texts.push(name);
+            }
+        } else if ct == Some(UIA_HyperlinkControlTypeId) {
+            let name = el_name(el);
+            if !name.trim().is_empty() {
+                if enabled && snap.links.len() < 40 {
+                    snap.links.push(name);
+                    link_els.push(el.clone());
+                } else if snap.texts.len() < 80 {
+                    snap.texts.push(name);
+                }
+            }
+        }
     }
 }
 
 unsafe fn scan_document_page(
     walker: &IUIAutomationTreeWalker,
     cache_req: &IUIAutomationCacheRequest,
+    doc_cond: Option<&IUIAutomationCondition>,
     doc: &IUIAutomationElement,
-) -> (PageSnapshot, Vec<IUIAutomationElement>, Vec<IUIAutomationElement>) {
+) -> (PageSnapshot, Vec<IUIAutomationElement>, Vec<IUIAutomationElement>, Vec<IUIAutomationElement>) {
     unsafe {
         let mut snap = PageSnapshot { doc_title: el_name(doc), ..Default::default() };
         let mut input_els = Vec::new();
         let mut button_els = Vec::new();
+        let mut link_els = Vec::new();
+
+        // Single-RPC batched FindAllBuildCache avoids depth cutoffs and 200+ COM roundtrips on React pages.
+        if let Some(cond) = doc_cond
+            && let Ok(arr) = doc.FindAllBuildCache(TreeScope_Descendants, cond, cache_req)
+            && let Ok(len) = arr.Length()
+        {
+            let count = (len.max(0) as usize).min(MAX_DOC_FINDALL_NODES);
+            for idx in 0..count {
+                if let Ok(el) = arr.GetElement(idx as i32) {
+                    push_doc_element(&el, &mut snap, &mut input_els, &mut button_els, &mut link_els);
+                }
+            }
+            return (snap, input_els, button_els, link_els);
+        }
+
         let mut queue = VecDeque::new();
         let mut first = el_first_child(walker, doc, cache_req);
         while let Some(c) = first {
@@ -1002,30 +1658,7 @@ unsafe fn scan_document_page(
             if visited > MAX_DOC_SCAN_NODES {
                 break;
             }
-            if !el_is_offscreen(&el) {
-                let enabled = el_is_enabled(&el);
-                let ct = el_control_type(&el);
-                if (ct == Some(UIA_EditControlTypeId) || ct == Some(UIA_ComboBoxControlTypeId)) && enabled {
-                    snap.inputs.push(InputSnap {
-                        name: el_name(&el),
-                        automation_id: el_automation_id(&el),
-                        help_text: el_help_text(&el),
-                        is_password: el_is_password(&el),
-                    });
-                    input_els.push(el.clone());
-                } else if ct == Some(UIA_ButtonControlTypeId) && enabled {
-                    snap.buttons.push(ButtonSnap {
-                        name: el_name(&el),
-                        automation_id: el_automation_id(&el),
-                    });
-                    button_els.push(el.clone());
-                } else if ct == Some(UIA_TextControlTypeId) || ct == Some(UIA_HyperlinkControlTypeId) {
-                    let name = el_name(&el);
-                    if !name.trim().is_empty() && snap.texts.len() < 80 {
-                        snap.texts.push(name);
-                    }
-                }
-            }
+            push_doc_element(&el, &mut snap, &mut input_els, &mut button_els, &mut link_els);
             if depth >= MAX_DOC_SCAN_DEPTH {
                 continue;
             }
@@ -1035,7 +1668,29 @@ unsafe fn scan_document_page(
                 queue.push_back((c, depth + 1));
             }
         }
-        (snap, input_els, button_els)
+        (snap, input_els, button_els, link_els)
+    }
+}
+
+fn is_handoff_scan_route(parsed: &ParsedAddressBar) -> bool {
+    if matches!(parsed.host.as_str(), "localhost" | "127.0.0.1") {
+        return true;
+    }
+    if is_chatgpt_host(&parsed.host) {
+        let p = parsed.path.to_ascii_lowercase();
+        return contains_any(&p, &["codex", "auth", "desktop", "callback", "oauth", "handoff", "success", "complete"]);
+    }
+    false
+}
+
+fn resolve_action_element(
+    target: Option<ActionTarget>,
+    button_els: &[IUIAutomationElement],
+    link_els: &[IUIAutomationElement],
+) -> Option<IUIAutomationElement> {
+    match target? {
+        ActionTarget::Button(i) => button_els.get(i).cloned(),
+        ActionTarget::Link(i) => link_els.get(i).cloned(),
     }
 }
 
@@ -1043,6 +1698,7 @@ unsafe fn scan_foreground_auth(
     automation: Option<&IUIAutomation>,
     walker: Option<&IUIAutomationTreeWalker>,
     cache_req: Option<&IUIAutomationCacheRequest>,
+    doc_cond: Option<&IUIAutomationCondition>,
     target_pid: Option<u32>,
 ) -> ScannedAuthPage {
     let Some((hwnd, pid, browser)) = foreground_browser(target_pid) else {
@@ -1108,6 +1764,22 @@ unsafe fn scan_foreground_auth(
             };
         };
         if let Some(route_state) = classify_host_route(&parsed) {
+            if matches!(route_state, LoginPageState::Completed { .. })
+                && is_handoff_scan_route(&parsed)
+                && let Some(doc) = doc_opt
+            {
+                let (snap, _, button_els, link_els) = scan_document_page(walker, cache_req, doc_cond, &doc);
+                let (raw_state, _, action_target) = classify_page_snapshot_with_path(&snap, &parsed.path);
+                if matches!(raw_state, LoginPageState::AppHandoff { has_launch: true }) {
+                    let submit_el = resolve_action_element(action_target, &button_els, &link_els);
+                    return ScannedAuthPage {
+                        probe: LoginProbe { hwnd_raw, pid, browser: Some(browser), host: parsed.host, state: raw_state },
+                        path: parsed.path,
+                        input_el: None,
+                        submit_el,
+                    };
+                }
+            }
             return ScannedAuthPage {
                 probe: LoginProbe { hwnd_raw, pid, browser: Some(browser), host: parsed.host, state: route_state },
                 path: parsed.path,
@@ -1123,15 +1795,15 @@ unsafe fn scan_foreground_auth(
                 submit_el: None,
             };
         };
-        let (snap, input_els, button_els) = scan_document_page(walker, cache_req, &doc);
-        let (raw_state, input_idx, btn_idx) = classify_page_snapshot(&snap);
+        let (snap, input_els, button_els, link_els) = scan_document_page(walker, cache_req, doc_cond, &doc);
+        let (raw_state, input_idx, action_target) = classify_page_snapshot_with_path(&snap, &parsed.path);
         let state = if is_chatgpt_host(&parsed.host) && matches!(raw_state, LoginPageState::Unknown) {
             LoginPageState::Loading
         } else {
             raw_state
         };
         let input_el = input_idx.and_then(|i| input_els.get(i).cloned());
-        let submit_el = btn_idx.and_then(|i| button_els.get(i).cloned());
+        let submit_el = resolve_action_element(action_target, &button_els, &link_els);
         ScannedAuthPage {
             probe: LoginProbe { hwnd_raw, pid, browser: Some(browser), host: parsed.host, state },
             path: parsed.path,
@@ -1145,19 +1817,21 @@ unsafe fn handle_probe(
     automation: Option<&IUIAutomation>,
     walker: Option<&IUIAutomationTreeWalker>,
     cache_req: Option<&IUIAutomationCacheRequest>,
+    doc_cond: Option<&IUIAutomationCondition>,
     target_pid: Option<u32>,
 ) -> LoginProbe {
-    unsafe { scan_foreground_auth(automation, walker, cache_req, target_pid).probe }
+    unsafe { scan_foreground_auth(automation, walker, cache_req, doc_cond, target_pid).probe }
 }
 
 unsafe fn handle_focus(
     automation: Option<&IUIAutomation>,
     walker: Option<&IUIAutomationTreeWalker>,
     cache_req: Option<&IUIAutomationCacheRequest>,
+    doc_cond: Option<&IUIAutomationCondition>,
     kind: LoginInputKind,
     target_pid: Option<u32>,
 ) -> Result<isize> {
-    let scanned = unsafe { scan_foreground_auth(automation, walker, cache_req, target_pid) };
+    let scanned = unsafe { scan_foreground_auth(automation, walker, cache_req, doc_cond, target_pid) };
     if !is_allowed_login_host_and_path(&scanned.probe.host, &scanned.path) {
         return Err(Win32Error::InvalidArg("当前窗口不是 OpenAI 登录域名，已中止聚焦".into()));
     }
@@ -1169,20 +1843,25 @@ unsafe fn handle_focus(
     };
     unsafe {
         el.SetFocus().map_err(|e| Win32Error::api("UIA SetFocus", e))?;
+        if el.CurrentHasKeyboardFocus().is_ok_and(|f| !f.as_bool()) {
+            let _ = el.SetFocus();
+        }
     }
     Ok(scanned.probe.hwnd_raw)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn handle_submit(
     automation: Option<&IUIAutomation>,
     walker: Option<&IUIAutomationTreeWalker>,
     cache_req: Option<&IUIAutomationCacheRequest>,
+    doc_cond: Option<&IUIAutomationCondition>,
     kind: LoginInputKind,
     target_pid: Option<u32>,
     hwnd_raw: isize,
     prefer_enter: bool,
 ) -> Result<()> {
-    let scanned = unsafe { scan_foreground_auth(automation, walker, cache_req, target_pid) };
+    let scanned = unsafe { scan_foreground_auth(automation, walker, cache_req, doc_cond, target_pid) };
     if !is_allowed_login_host_and_path(&scanned.probe.host, &scanned.path) {
         return Err(Win32Error::InvalidArg("当前窗口不是 OpenAI 登录域名，已中止提交".into()));
     }
@@ -1211,11 +1890,84 @@ unsafe fn handle_submit(
     send_enter_to_browser(scanned.probe.hwnd_raw)
 }
 
+unsafe fn handle_invoke_handoff(
+    automation: Option<&IUIAutomation>,
+    walker: Option<&IUIAutomationTreeWalker>,
+    cache_req: Option<&IUIAutomationCacheRequest>,
+    doc_cond: Option<&IUIAutomationCondition>,
+    target_pid: Option<u32>,
+    hwnd_raw: isize,
+) -> Result<()> {
+    let scanned = unsafe { scan_foreground_auth(automation, walker, cache_req, doc_cond, target_pid) };
+    if !is_closable_login_host(&scanned.probe.host) {
+        return Err(Win32Error::InvalidArg("当前窗口不是 OpenAI/本地回调域名，已中止唤起".into()));
+    }
+    if hwnd_raw != 0 && scanned.probe.hwnd_raw != hwnd_raw {
+        return Err(Win32Error::InvalidArg("浏览器窗口已切换，已中止唤起".into()));
+    }
+    if !matches!(scanned.probe.state, LoginPageState::AppHandoff { has_launch: true }) {
+        return Err(Win32Error::InvalidArg("当前页面未检测到唤起按钮".into()));
+    }
+    let Some(el) = scanned.submit_el else {
+        return Err(Win32Error::InvalidArg("未找到唤起 ChatGPT 控件".into()));
+    };
+    if let Ok(invoke) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+        && unsafe { invoke.Invoke() }.is_ok()
+    {
+        return Ok(());
+    }
+    unsafe {
+        el.SetFocus().map_err(|e| Win32Error::api("UIA SetFocus(handoff)", e))?;
+    }
+    thread::sleep(Duration::from_millis(25));
+    send_enter_to_browser(scanned.probe.hwnd_raw)
+}
+
+// A Chromium tab-modal dialog can replace the entire accessible browser chrome.
+// Match all evidence within ONE native dialog, never in the web document or a
+// sibling bubble (notably Chrome's simultaneous save-password prompt).
+#[derive(Default)]
+struct ProtocolDialog {
+    external: bool,
+    login_origin: bool,
+    open_app: bool,
+    cancel: Vec<IUIAutomationElement>,
+}
+
+fn is_login_prompt_origin(label: &str) -> bool {
+    label.split_whitespace().any(|word| matches!(word,
+        "https://chatgpt.com" | "https://www.chatgpt.com"
+        | "https://auth.openai.com" | "https://auth0.openai.com"
+    ))
+}
+
+fn is_login_launch_button(name: &str) -> bool {
+    let compact = name.split_whitespace().collect::<String>().to_ascii_lowercase();
+    matches!(compact.as_str(), "打开chatgpt" | "打开codex" | "開啟chatgpt" | "開啟codex"
+        | "openchatgpt" | "opencodex")
+}
+
+// Only modal descendants provide prompt text. Chrome may copy the page
+// title to BrowserRootView or the outer window when no protocol prompt exists.
+fn protocol_prompt_control(class: &str, in_dialog: bool, ct: Option<UIA_CONTROLTYPE_ID>) -> bool {
+    class == "ExternalProtocolDialog"
+        || (in_dialog && (ct == Some(UIA_TextControlTypeId)
+            || ct == Some(UIA_CheckBoxControlTypeId)
+            || ct == Some(UIA_ButtonControlTypeId)))
+}
+
+impl ProtocolDialog {
+    fn can_dismiss(&self) -> bool {
+        self.external && self.login_origin && self.open_app && self.cancel.len() == 1
+    }
+}
+
 unsafe fn handle_inspect_window_for_close(
     automation: Option<&IUIAutomation>,
     walker: Option<&IUIAutomationTreeWalker>,
     cache_req: Option<&IUIAutomationCacheRequest>,
     hwnd_raw: isize,
+    dismiss: bool,
 ) -> Option<ChromeCloseInfo> {
     if !is_browser_window_alive(hwnd_raw) {
         return None;
@@ -1227,14 +1979,14 @@ unsafe fn handle_inspect_window_for_close(
     unsafe {
         let root = automation.ElementFromHandle(hwnd).ok()?;
         let mut queue = VecDeque::new();
-        queue.push_back((root, 0usize));
+        queue.push_back((root, 0usize, None::<usize>));
+        let mut dialogs = Vec::<ProtocolDialog>::new();
         let mut visited = 0usize;
         let mut addr_value: Option<String> = None;
-        let mut fallback_addr: Option<String> = None;
         let mut tab_count = 0usize;
         let mut handoff_prompt = !IsWindowEnabled(hwnd).as_bool();
 
-        while let Some((el, depth)) = queue.pop_front() {
+        while let Some((el, depth, mut scope)) = queue.pop_front() {
             visited += 1;
             if visited > MAX_CHROME_SCAN_NODES {
                 break;
@@ -1243,12 +1995,39 @@ unsafe fn handle_inspect_window_for_close(
             if ct == Some(UIA_DocumentControlTypeId) {
                 continue;
             }
-            // Browser chrome only. Never invoke a protocol handler or grant permission.
-            if (ct == Some(UIA_ButtonControlTypeId) || ct == Some(UIA_WindowControlTypeId)
-                || ct == Some(UIA_TextControlTypeId)) && !el_is_offscreen(&el)
-                && is_open_app_prompt(&el_name(&el))
-            {
-                handoff_prompt = true;
+            let class = el.CachedClassName().or_else(|_| el.CurrentClassName())
+                .map(|s| s.to_string()).unwrap_or_default();
+            if ct == Some(UIA_WindowControlTypeId) {
+                scope = None;
+            }
+            if class == "DialogClientView" {
+                scope = Some(dialogs.len());
+                dialogs.push(ProtocolDialog::default());
+            }
+            if protocol_prompt_control(&class, scope.is_some(), ct) && !el_is_offscreen(&el) {
+                if class == "ExternalProtocolDialog" {
+                    handoff_prompt = true;
+                    if let Some(index) = scope {
+                        dialogs[index].external = true;
+                    }
+                } else if let Some(index) = scope {
+                    let dialog = &mut dialogs[index];
+                    if ct == Some(UIA_TextControlTypeId) || ct == Some(UIA_CheckBoxControlTypeId) {
+                        let label = el_name(&el);
+                        handoff_prompt |= is_open_app_prompt(&label);
+                        dialog.login_origin |= is_login_prompt_origin(&label);
+                    } else if ct == Some(UIA_ButtonControlTypeId) {
+                        let name = el_name(&el);
+                        dialog.open_app |= is_login_launch_button(&name);
+                        handoff_prompt |= dialog.open_app;
+                        if dismiss && matches!(name.trim(), "取消" | "Cancel") && el_is_enabled(&el) {
+                            dialog.cancel.push(el.clone());
+                        }
+                    }
+                }
+            }
+            if ct == Some(UIA_ButtonControlTypeId) || ct == Some(UIA_MenuItemControlTypeId) {
+                continue;
             }
             if ct == Some(UIA_TabItemControlTypeId) {
                 tab_count = tab_count.saturating_add(1);
@@ -1260,11 +2039,6 @@ unsafe fn handle_inspect_window_for_close(
                     if let Some(v) = el_value(&el) {
                         addr_value = Some(v);
                     }
-                } else if fallback_addr.is_none()
-                    && let Some(v) = el_value(&el)
-                    && extract_host_from_address_bar(&v).is_some()
-                {
-                    fallback_addr = Some(v);
                 }
             }
             if depth >= MAX_CHROME_SCAN_DEPTH {
@@ -1273,34 +2047,86 @@ unsafe fn handle_inspect_window_for_close(
             let mut child = el_first_child(walker, &el, cache_req);
             while let Some(c) = child {
                 child = el_next_sibling(walker, &c, cache_req);
-                queue.push_back((c, depth + 1));
+                queue.push_back((c, depth + 1, scope));
             }
         }
+        // Invoke only the native Cancel button. The next poll must rediscover
+        // the address bar and tab count before it can request any close.
+        let mut matches = dialogs.iter().filter(|d| d.can_dismiss());
+        let dismiss_requested = if dismiss && handoff_prompt && visited <= MAX_CHROME_SCAN_NODES
+            && let Some(dialog) = matches.next()
+            && matches.next().is_none()
+            && is_browser_window_alive(hwnd_raw)
+            && let Ok(inv) = dialog.cancel[0].GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        {
+            inv.Invoke().is_ok()
+        } else {
+            false
+        };
         Some(ChromeCloseInfo {
-            named_address: addr_value.is_some(), addr: addr_value.or(fallback_addr),
-            tab_count, handoff_prompt,
+            named_address: addr_value.is_some(), addr: addr_value,
+            tab_count, handoff_prompt, dismiss_requested,
         })
     }
 }
 
 fn inspect_window_for_close(hwnd_raw: isize) -> Option<ChromeCloseInfo> {
+    inspect_window_for_cleanup(hwnd_raw, false)
+}
+
+fn inspect_window_for_cleanup(hwnd_raw: isize, dismiss: bool) -> Option<ChromeCloseInfo> {
     if !is_browser_window_alive(hwnd_raw) {
         return None;
     }
     let (reply_tx, reply_rx) = bounded(1);
     uia_login_worker()
-        .try_send(UiaRequest::InspectWindowForClose { hwnd_raw, reply: reply_tx })
+        .try_send(UiaRequest::InspectWindowForClose { hwnd_raw, dismiss, reply: reply_tx })
         .ok()?;
     reply_rx.recv_timeout(Duration::from_millis(800)).ok().flatten()
 }
 
+#[cfg(test)]
 fn cleanup_state(info: &ChromeCloseInfo) -> LoginCleanup {
-    if info.handoff_prompt { return LoginCleanup::Prompt; }
-    if !info.named_address || info.tab_count == 0 { return LoginCleanup::Unavailable; }
+    cleanup_state_with_options(info, false, false)
+}
+
+#[cfg(test)]
+fn cleanup_state_with_handoff(info: &ChromeCloseInfo, allow_handoff_host: bool) -> LoginCleanup {
+    cleanup_state_with_options(info, allow_handoff_host, false)
+}
+
+fn cleanup_state_with_options(
+    info: &ChromeCloseInfo,
+    allow_handoff_host: bool,
+    close_even_if_prompt: bool,
+) -> LoginCleanup {
+    if info.dismiss_requested {
+        return LoginCleanup::PromptDismissRequested;
+    }
+    if info.handoff_prompt {
+        // The prompt is still blocking, or we couldn't safely identify its Cancel button.
+        return if close_even_if_prompt { LoginCleanup::Unavailable } else { LoginCleanup::Prompt };
+    }
+    if !info.named_address || info.tab_count == 0 {
+        return LoginCleanup::Unavailable;
+    }
+    if info.addr.as_deref().is_some_and(|addr| !addr.trim().is_empty() && is_internal_blank_address(addr)) {
+        // A surviving blank tab is identifiable even though it has no HTTP host.
+        return LoginCleanup::OtherPage(info.tab_count);
+    }
     let Some(parsed) = info.addr.as_deref().and_then(extract_host_from_address_bar) else {
         return LoginCleanup::Unavailable;
     };
-    if matches!(classify_host_route(&parsed), Some(LoginPageState::Completed { .. })) {
+    // A different ChatGPT conversation is not a callback, even on the same host.
+    if is_chatgpt_host(&parsed.host) && parsed.path != "/"
+        && !is_chatgpt_auth_path(&parsed.path)
+        && !matches!(parsed.path.trim_end_matches('/'), "/codex/open-app" | "/codex/callback" | "/codex/success")
+    {
+        return LoginCleanup::OtherPage(info.tab_count);
+    }
+    if matches!(classify_host_route(&parsed), Some(LoginPageState::Completed { .. }))
+        || (allow_handoff_host && !parsed.explicit_http && is_allowed_login_host_and_path(&parsed.host, &parsed.path))
+    {
         LoginCleanup::Ready
     } else {
         LoginCleanup::OtherPage(info.tab_count)
@@ -1309,12 +2135,38 @@ fn cleanup_state(info: &ChromeCloseInfo) -> LoginCleanup {
 
 /// One observation or close request. A queued window message is not proof of closure.
 pub fn cleanup_completed_page(hwnd_raw: isize, request: bool) -> LoginCleanup {
+    cleanup_completed_page_with_options(hwnd_raw, request, false, false)
+}
+
+/// Same as [`cleanup_completed_page`], optionally allowing verified OpenAI/ChatGPT desktop-handoff
+/// pages (`chatgpt.com/codex/desktop-auth`, `auth.openai.com/...`) to close after handoff.
+pub fn cleanup_completed_page_with_handoff(
+    hwnd_raw: isize,
+    request: bool,
+    allow_handoff_host: bool,
+) -> LoginCleanup {
+    cleanup_completed_page_with_options(hwnd_raw, request, allow_handoff_host, false)
+}
+
+/// Full cleanup variant: when `close_even_if_prompt` is `true` (only after Codex Desktop has
+/// already persisted fresh OAuth credentials to `.codex/auth.json`), dismisses/closes the
+/// finished login window without clicking or granting Chrome's external-protocol permission prompt.
+pub fn cleanup_completed_page_with_options(
+    hwnd_raw: isize,
+    request: bool,
+    allow_handoff_host: bool,
+    close_even_if_prompt: bool,
+) -> LoginCleanup {
     let hwnd = HWND(hwnd_raw as *mut _);
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } { return LoginCleanup::Gone; }
-    let Some(info) = inspect_window_for_close(hwnd_raw) else { return LoginCleanup::Unavailable; };
-    let state = cleanup_state(&info);
+    let Some(info) = inspect_window_for_cleanup(hwnd_raw, request && close_even_if_prompt) else {
+        return LoginCleanup::Unavailable;
+    };
+    let state = cleanup_state_with_options(&info, allow_handoff_host, close_even_if_prompt);
     if !request || state != LoginCleanup::Ready { return state; }
-    if !request_page_close(hwnd, info.tab_count, true) { return LoginCleanup::Unavailable; }
+    if !request_page_close(hwnd, info.tab_count, true, allow_handoff_host) {
+        return LoginCleanup::Unavailable;
+    }
     if info.tab_count == 1 { LoginCleanup::WindowRequested } else { LoginCleanup::TabRequested(info.tab_count) }
 }
 
@@ -1341,10 +2193,15 @@ pub fn close_login_page(hwnd_raw: isize) -> bool {
     if !allowed_to_close || info.handoff_prompt {
         return false;
     }
-    request_page_close(HWND(hwnd_raw as *mut _), info.tab_count, false)
+    request_page_close(HWND(hwnd_raw as *mut _), info.tab_count, false, false)
 }
 
-fn request_page_close(hwnd: HWND, tabs: usize, completed_only: bool) -> bool {
+fn request_page_close(
+    hwnd: HWND,
+    tabs: usize,
+    completed_only: bool,
+    allow_handoff_host: bool,
+) -> bool {
     if tabs == 1 {
         return unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() };
     }
@@ -1367,7 +2224,11 @@ fn request_page_close(hwnd: HWND, tabs: usize, completed_only: bool) -> bool {
     thread::sleep(Duration::from_millis(45));
     if completed_only {
         let Some(current) = inspect_window_for_close(hwnd.0 as isize) else { return false; };
-        if current.tab_count != tabs || cleanup_state(&current) != LoginCleanup::Ready { return false; }
+        if current.tab_count != tabs
+            || cleanup_state_with_options(&current, allow_handoff_host, false) != LoginCleanup::Ready
+        {
+            return false;
+        }
     }
     if unsafe { GetForegroundWindow() } != hwnd {
         return false;
@@ -2016,7 +2877,7 @@ pub fn perform_codex_desktop_action_with_attempt(
 
 unsafe extern "system" fn enum_browser_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
-        if IsWindowVisible(hwnd).as_bool() && browser_info_for_hwnd(hwnd).is_some() {
+        if is_top_level_browser_window(hwnd).is_some() {
             let out = &mut *(lparam.0 as *mut Vec<isize>);
             out.push(hwnd.0 as isize);
         }
@@ -2127,18 +2988,123 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_waits_for_protocol_prompt_and_requires_known_browser_controls() {
-        for name in ["打开 ChatGPT", "Open ChatGPT?", "打开“ChatGPT”", "Open Codex"] {
-            assert!(is_open_app_prompt(name));
+    fn browser_title_is_not_a_protocol_dialog() {
+        use windows::Win32::UI::Accessibility::UIA_PaneControlTypeId;
+        assert!(is_open_app_prompt("打开 ChatGPT - Google Chrome"));
+        assert!(!protocol_prompt_control("BrowserRootView", false, Some(UIA_PaneControlTypeId)));
+        assert!(!protocol_prompt_control("RootView", false, Some(UIA_WindowControlTypeId)));
+        assert!(!protocol_prompt_control("Label", false, Some(UIA_TextControlTypeId)));
+        assert!(!protocol_prompt_control("Textfield", true, Some(UIA_EditControlTypeId)));
+        assert!(protocol_prompt_control("ExternalProtocolDialog", true, Some(UIA_PaneControlTypeId)));
+        assert!(protocol_prompt_control("Label", true, Some(UIA_TextControlTypeId)));
+        assert!(protocol_prompt_control("MdTextButton", true, Some(UIA_ButtonControlTypeId)));
+        assert!(!is_login_launch_button("保存"));
+        assert!(!is_open_app_prompt("要保存密码吗？"));
+    }
+
+    #[test]
+    fn native_handoff_requires_login_origin_and_exact_app() {
+        assert!(is_login_prompt_origin("https://chatgpt.com 想打开此应用。"));
+        assert!(is_login_prompt_origin("Always allow https://auth.openai.com to open links"));
+        for other in ["http://chatgpt.com", "https://chatgpt.com.example.org", "https://chatgpt.com@other.com",
+                      "要保存密码吗？", "http://127.0.0.1:8080"] {
+            assert!(!is_login_prompt_origin(other));
         }
-        assert!(!is_open_app_prompt("Open new tab"));
+        for launch in ["打开ChatGPT", "打开 ChatGPT", "Open Codex", "開啟 ChatGPT"] {
+            assert!(is_login_launch_button(launch));
+        }
+        for other in ["取消", "保存", "打开计算器", "Open ChatGPT Clone", "Open in browser"] {
+            assert!(!is_login_launch_button(other));
+        }
+    }
+
+    #[test]
+    fn modal_hides_all_tabs_and_address_until_next_scan() {
         let mut info = ChromeCloseInfo {
-            addr: Some("https://chatgpt.com/".into()), named_address: true,
-            tab_count: 1, handoff_prompt: true,
+            addr: None, named_address: false, tab_count: 0,
+            handoff_prompt: true, dismiss_requested: false,
         };
         assert_eq!(cleanup_state(&info), LoginCleanup::Prompt);
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Unavailable);
+        info.dismiss_requested = true;
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::PromptDismissRequested);
+        info.dismiss_requested = false;
         info.handoff_prompt = false;
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Unavailable);
+        info.named_address = true;
+        info.tab_count = 2;
+        info.addr = Some("chatgpt.com/codex/open-app?source=login&app_brand=chatgpt".into());
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Ready);
+        info.tab_count = 1;
+        for other in ["about:blank", "chrome://newtab/", "chatgpt.com/c/my-chat", "example.org"] {
+            info.addr = Some(other.into());
+            assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::OtherPage(1));
+        }
+    }
+
+    #[test]
+    fn cleanup_waits_for_protocol_prompt_and_requires_known_browser_controls() {
+        for name in [
+            "打开 ChatGPT",
+            "Open ChatGPT?",
+            "打开“ChatGPT”",
+            "Open Codex",
+            "要打开 ChatGPT 吗？",
+            "要打开“ChatGPT”吗？",
+            "要打开 Codex 吗？",
+            "此网站正在尝试打开 ChatGPT。",
+            "https://chatgpt.com 想打开此应用。",
+            "https://chatgpt.com wants to open this application.",
+            "始终允许 chatgpt.com 在关联的应用中打开此类链接",
+        ] {
+            assert!(is_open_app_prompt(name), "expected prompt match: {name}");
+        }
+        for not_prompt in ["Open new tab", "打开新标签页", "ChatGPT - Google Chrome"] {
+            assert!(!is_open_app_prompt(not_prompt), "unexpected prompt match: {not_prompt}");
+        }
+        let mut info = ChromeCloseInfo {
+            addr: Some("https://chatgpt.com/".into()), named_address: true,
+            tab_count: 1, handoff_prompt: true, dismiss_requested: false,
+        };
+        assert_eq!(BrowserKind::from_config_str("edge"), Some(BrowserKind::Edge));
+        assert_eq!(BrowserKind::from_config_str("Chrome"), Some(BrowserKind::Chrome));
+        assert_eq!(BrowserKind::from_config_str("google"), Some(BrowserKind::Chrome));
+        assert_eq!(BrowserKind::from_config_str("auto"), None);
+        assert_eq!(BrowserKind::Chrome.config_key(), "chrome");
+        assert_eq!(BrowserKind::Edge.short_label(), "Edge");
+        assert_eq!(LoginBrowserMode::from_config_str("chrome_profile"), Some(LoginBrowserMode::ChromeProfile));
+        assert_eq!(LoginBrowserMode::from_config_str("chrome"), Some(LoginBrowserMode::ChromeIncognito));
+        assert_eq!(LoginBrowserMode::from_config_str("edge"), Some(LoginBrowserMode::EdgeInPrivate));
+        assert_eq!(LoginBrowserMode::from_config_str("auto"), None);
+        assert!(LoginBrowserMode::ChromeProfile.is_persistent());
+        assert!(!LoginBrowserMode::ChromeIncognito.is_persistent());
+        let tmp = std::env::temp_dir().join(format!("rust_clip_prof_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Profile 2")).unwrap();
+        std::fs::write(tmp.join("Profile 2").join("Preferences"), b"{}").unwrap();
+        assert_eq!(pick_browser_profile_dir_in(&tmp).as_deref(), Some("Profile 2"));
+        std::fs::create_dir_all(tmp.join("Default")).unwrap();
+        std::fs::write(tmp.join("Default").join("Preferences"), b"{}").unwrap();
+        assert_eq!(pick_browser_profile_dir_in(&tmp).as_deref(), Some("Default"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(cleanup_state(&info), LoginCleanup::Prompt);
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Unavailable);
+        info.handoff_prompt = false;
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Ready);
+        info.addr = Some("https://chatgpt.com/codex/open-app?source=login&app_brand=chatgpt".into());
+        info.handoff_prompt = true;
+        assert_eq!(cleanup_state(&info), LoginCleanup::Prompt);
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Unavailable);
+        info.handoff_prompt = false;
+        assert_eq!(cleanup_state_with_options(&info, true, true), LoginCleanup::Ready);
+        info.addr = Some("https://chatgpt.com/".into());
         assert_eq!(cleanup_state(&info), LoginCleanup::Ready);
+        info.addr = Some("https://chatgpt.com/codex/desktop-auth?codex_streamlined_login=true".into());
+        assert_eq!(cleanup_state_with_handoff(&info, false), LoginCleanup::OtherPage(1));
+        assert_eq!(cleanup_state_with_handoff(&info, true), LoginCleanup::Ready);
+        info.addr = Some("http://auth.openai.com/u/login".into());
+        assert_eq!(cleanup_state_with_handoff(&info, true), LoginCleanup::OtherPage(1));
+        info.addr = Some("https://chatgpt.com/".into());
         info.tab_count = 0;
         assert_eq!(cleanup_state(&info), LoginCleanup::Unavailable);
         info.tab_count = 2;
@@ -2147,6 +3113,7 @@ mod tests {
         info.named_address = true;
         info.addr = Some("https://chatgpt.com.example.org/".into());
         assert_eq!(cleanup_state(&info), LoginCleanup::OtherPage(2));
+        assert_eq!(cleanup_state_with_handoff(&info, true), LoginCleanup::OtherPage(2));
     }
 
     #[test]
@@ -2238,6 +3205,7 @@ mod tests {
         let cf = PageSnapshot {
             doc_title: "Just a moment...".into(),
             texts: vec!["Verify you are human".into()],
+            links: vec![],
             inputs: vec![inp("Email address", "email", "", false)],
             buttons: vec![btn("Continue")],
         };
@@ -2246,42 +3214,168 @@ mod tests {
         let email = PageSnapshot {
             doc_title: "Log in".into(),
             texts: vec!["Welcome back".into()],
+            links: vec![],
             inputs: vec![inp("Email address", "email-input", "", false)],
             buttons: vec![btn("Continue with Google"), btn("Continue")],
         };
-        assert_eq!(classify_page_snapshot(&email), (LoginPageState::Email { has_next: true }, Some(0), Some(1)));
+        assert_eq!(classify_page_snapshot(&email), (LoginPageState::Email { has_next: true }, Some(0), Some(ActionTarget::Button(1))));
 
         let pw = PageSnapshot {
             doc_title: "Enter your password".into(),
             texts: vec![],
+            links: vec![],
             inputs: vec![inp("Password", "", "", true)],
             buttons: vec![btn("Forgot password?"), btn("Continue")],
         };
-        assert_eq!(classify_page_snapshot(&pw), (LoginPageState::Password { has_next: true }, Some(0), Some(1)));
+        assert_eq!(classify_page_snapshot(&pw), (LoginPageState::Password { has_next: true }, Some(0), Some(ActionTarget::Button(1))));
 
         let totp = PageSnapshot {
             doc_title: "Verify your identity".into(),
             texts: vec!["Enter the 6-digit code from your authenticator app".into()],
+            links: vec![],
             inputs: vec![inp("One-time code", "code", "", false)],
             buttons: vec![btn("Verify")],
         };
-        assert_eq!(classify_page_snapshot(&totp), (LoginPageState::Totp { has_next: true }, Some(0), Some(0)));
+        assert_eq!(classify_page_snapshot(&totp), (LoginPageState::Totp { has_next: true }, Some(0), Some(ActionTarget::Button(0))));
+
+        // Auth0 / OpenAI Chinese & English TOTP pages ("代码", "一次性密码应用", "authentication app", "一次性密码")
+        let zh_totp = PageSnapshot {
+            doc_title: "验证您的身份".into(),
+            texts: vec!["检查您首选的一次性密码应用以获取代码。".into()],
+            links: vec!["尝试其他方法".into()],
+            inputs: vec![inp("代码", ":r1:", "", false)],
+            buttons: vec![btn("使用其他验证方式"), btn("继续")],
+        };
+        assert_eq!(classify_page_snapshot(&zh_totp), (LoginPageState::Totp { has_next: true }, Some(0), Some(ActionTarget::Button(1))));
+
+        let otp_password_label = PageSnapshot {
+            doc_title: "Verify your identity".into(),
+            texts: vec!["Check your preferred one-time password application for a code.".into()],
+            links: vec![],
+            inputs: vec![inp("一次性密码", "", "", false)],
+            buttons: vec![btn("继续")],
+        };
+        assert_eq!(classify_page_snapshot(&otp_password_label), (LoginPageState::Totp { has_next: true }, Some(0), Some(ActionTarget::Button(0))));
+
+        // Chinese Email OTP page labeled "代码" even with a secondary "使用身份验证器" link must stay EmailOtp
+        let zh_email_otp = PageSnapshot {
+            doc_title: "检查您的收件箱".into(),
+            texts: vec!["输入我们刚刚发送到 demo@example.com 的代码。".into()],
+            links: vec!["使用身份验证器应用".into()],
+            inputs: vec![inp("代码", "", "", false)],
+            buttons: vec![btn("重新发送电子邮件"), btn("继续")],
+        };
+        assert_eq!(classify_page_snapshot(&zh_email_otp), (LoginPageState::EmailOtp { has_next: true }, Some(0), Some(ActionTarget::Button(1))));
+
+        // Unlabeled 6-box segmented Email OTP input with URL path hint
+        let segmented_otp = PageSnapshot {
+            doc_title: "Check your inbox".into(),
+            texts: vec!["We sent a verification code to your email".into()],
+            links: vec![],
+            inputs: (0..6).map(|_| inp("", "", "", false)).collect(),
+            buttons: vec![btn("Resend email"), btn("Continue")],
+        };
+        assert_eq!(
+            classify_page_snapshot_with_path(&segmented_otp, "/email-verification"),
+            (LoginPageState::EmailOtp { has_next: true }, Some(0), Some(ActionTarget::Button(1)))
+        );
+
+        // Generic unlabeled code screen without email/authenticator cues becomes VerificationCode
+        let generic_code = PageSnapshot {
+            doc_title: "Enter code".into(),
+            texts: vec!["Enter the 6-digit code".into()],
+            links: vec![],
+            inputs: vec![inp("代码", "", "", false)],
+            buttons: vec![btn("继续")],
+        };
+        assert_eq!(classify_page_snapshot(&generic_code), (LoginPageState::VerificationCode { has_next: true }, Some(0), Some(ActionTarget::Button(0))));
 
         let otp = PageSnapshot {
             doc_title: "Check your inbox".into(),
             texts: vec!["We sent a verification code to your email".into()],
+            links: vec![],
             inputs: vec![inp("Verification code", "", "", false)],
             buttons: vec![btn("Resend email"), btn("Continue")],
         };
-        assert_eq!(classify_page_snapshot(&otp), (LoginPageState::EmailOtp { has_next: true }, Some(0), Some(1)));
+        assert_eq!(classify_page_snapshot(&otp), (LoginPageState::EmailOtp { has_next: true }, Some(0), Some(ActionTarget::Button(1))));
 
         let consent = PageSnapshot {
             doc_title: "Choose a workspace".into(),
             texts: vec!["Select a workspace to authorize".into()],
+            links: vec![],
             inputs: vec![],
             buttons: vec![btn("Continue")],
         };
-        assert_eq!(classify_page_snapshot(&consent), (LoginPageState::ConsentOrWorkspace, None, Some(0)));
+        assert_eq!(classify_page_snapshot(&consent), (LoginPageState::ConsentOrWorkspace, None, Some(ActionTarget::Button(0))));
+
+        // Post-login AppHandoff: in-page launch button, in-page launch hyperlink, and close-tab-only screen
+        let handoff_btn = PageSnapshot {
+            doc_title: "Signed in to Codex".into(),
+            texts: vec!["Click below to return to ChatGPT.".into()],
+            links: vec![],
+            inputs: vec![],
+            buttons: vec![btn("Open ChatGPT")],
+        };
+        assert_eq!(
+            classify_page_snapshot(&handoff_btn),
+            (LoginPageState::AppHandoff { has_launch: true }, None, Some(ActionTarget::Button(0)))
+        );
+
+        let handoff_link = PageSnapshot {
+            doc_title: "登录成功".into(),
+            texts: vec!["如果未自动跳转，请点击下方按钮。".into()],
+            links: vec!["打开 ChatGPT".into()],
+            inputs: vec![],
+            buttons: vec![],
+        };
+        assert_eq!(
+            classify_page_snapshot(&handoff_link),
+            (LoginPageState::AppHandoff { has_launch: true }, None, Some(ActionTarget::Link(0)))
+        );
+
+        let handoff_done = PageSnapshot {
+            doc_title: "Signed in".into(),
+            texts: vec!["Authentication successful. You can close this tab.".into()],
+            links: vec![],
+            inputs: vec![],
+            buttons: vec![],
+        };
+        assert_eq!(
+            classify_page_snapshot(&handoff_done),
+            (LoginPageState::AppHandoff { has_launch: false }, None, None)
+        );
+
+        // Login button "Sign in with ChatGPT" must NOT be misclassified as AppHandoff
+        let sign_in_btn = PageSnapshot {
+            doc_title: "Sign in".into(),
+            texts: vec!["Welcome".into()],
+            links: vec![],
+            inputs: vec![],
+            buttons: vec![btn("Sign in with ChatGPT")],
+        };
+        assert_ne!(classify_page_snapshot(&sign_in_btn).0, LoginPageState::AppHandoff { has_launch: true });
+
+        let deactivated = PageSnapshot {
+            doc_title: "Authentication Error - OpenAI".into(),
+            texts: vec![
+                "Authentication Error".into(),
+                "You do not have an account because it has been deleted or deactivated.".into(),
+                "error_code: account_deactivated".into(),
+            ],
+            links: vec![],
+            inputs: vec![],
+            buttons: vec![btn("Try again"), btn("Copy diagnostics")],
+        };
+        assert_eq!(classify_page_snapshot(&deactivated), (LoginPageState::AccountDeactivated, None, None));
+
+        let generic_auth_err = PageSnapshot {
+            doc_title: "Authentication Error - OpenAI".into(),
+            texts: vec!["Authentication Error".into(), "request_id: abc".into()],
+            links: vec![],
+            inputs: vec![],
+            buttons: vec![btn("Try again"), btn("Copy diagnostics")],
+        };
+        assert_eq!(classify_page_snapshot(&generic_auth_err), (LoginPageState::AuthError, None, None));
 
         assert_eq!(classify_page_snapshot(&PageSnapshot::default()), (LoginPageState::Loading, None, None));
     }
@@ -2422,6 +3516,9 @@ mod tests {
             assert!(is_ignored_desktop_window_class(ignored), "expected ignore: {ignored}");
         }
         assert!(!is_ignored_desktop_window_class("Chrome_WidgetWin_1"));
+        assert!(is_chromium_main_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_chromium_main_window_class("SoPY_Status"));
+        assert!(!is_chromium_main_window_class("Chrome_WidgetWin_0"));
         assert!(!desktop_window_size_ok([1690, 612, 1925, 656], false));
         assert!(desktop_window_size_ok([200, 211, 1648, 905], false));
         assert!(desktop_window_size_ok([-32000, -32000, -31840, -31972], true));

@@ -90,6 +90,13 @@ pub struct UpdateCheckResult {
 }
 
 impl UpdateCheckResult {
+    pub fn has_windows_release(&self) -> bool {
+        self.ok && self.source == UpdateSource::GitHubRelease
+            && self.install_hint == "release_binary"
+            && self.asset_name.eq_ignore_ascii_case("rust-clip-windows-x86_64.exe")
+            && is_allowed_download_url(&self.asset_url) && is_allowed_download_url(&self.checksums_url)
+    }
+
     pub fn has_any_cloud_update(&self) -> bool { self.ok && (self.has_update || self.has_newer_commit) }
     pub fn short_remote_sha(&self) -> &str { &self.remote_commit_sha[..self.remote_commit_sha.len().min(7)] }
     pub fn short_local_sha(&self) -> &str { &self.local_commit_sha[..self.local_commit_sha.len().min(7)] }
@@ -174,6 +181,8 @@ impl UpdateApplyResult {
 
 #[derive(Debug, Clone)]
 pub struct ApplyUpdateOptions {
+    /// Only explicit developer requests may fall back to a local toolchain.
+    pub allow_source_build: bool,
     pub data_dir: PathBuf,
     pub force_check: bool,
     pub force_reinstall: bool,
@@ -186,7 +195,7 @@ impl ApplyUpdateOptions {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(), force_check: true, force_reinstall: false, relaunch: true,
-            target_exe_override: None, source_dir_override: None,
+            target_exe_override: None, source_dir_override: None, allow_source_build: false,
         }
     }
 }
@@ -846,6 +855,37 @@ fn read_git_head_sha(repo_root: &Path) -> Option<String> {
 // ── Public Check-for-Updates API ─────────────────────────────────────────────
 
 pub fn check_for_updates(data_dir: &Path, force: bool) -> UpdateCheckResult {
+    check_release_with(data_dir, force, current_app_version(), now_epoch_ms(), default_fetch_metadata)
+}
+
+fn check_release_with(
+    data_dir: &Path, force: bool, version: &str, now: i64,
+    mut fetch: impl FnMut(&str, u64) -> Result<HttpResponse, String>,
+) -> UpdateCheckResult {
+    if !force && let Some(c) = load_cached_update_status(data_dir)
+        && c.has_windows_release() && c.current_version == normalize_version_tag(version)
+        && (0..CHECK_TTL_SECS * 1000).contains(&(now - c.checked_at_ms))
+    {
+        return c;
+    }
+    let error = |msg: &str| UpdateCheckResult::err(version, "", "release_binary", now, None, msg.to_owned());
+    let response = match fetch(RELEASE_LATEST_API_URL, DEFAULT_TIMEOUT_SECS) {
+        Ok(r) if r.status == 200 => r,
+        Ok(r) if matches!(r.status, 403 | 429) => return error("GitHub 暂时限制访问，请稍后重试或手动下载 Windows 版。"),
+        Ok(r) if r.status == 404 => return error("暂未找到正式发布的 Windows 版，请稍后再检查。"),
+        _ => return error("暂时无法连接 GitHub，请重试或手动下载 Windows 版。"),
+    };
+    let Ok(release) = parse_github_release_json(&response.body, version, "", "release_binary", now) else {
+        return error("无法读取正式版信息，请稍后重试或手动下载 Windows 版。");
+    };
+    if !release.has_windows_release() {
+        return error("Windows 程序或校验文件尚未就绪，请稍后重试。");
+    }
+    write_cache_atomic(data_dir, &release);
+    release
+}
+
+pub fn check_with_source_fallback(data_dir: &Path, force: bool) -> UpdateCheckResult {
     let repo_root = detect_git_repo_root(env::current_exe().ok().as_deref(), None);
     let local_sha = repo_root.as_deref().and_then(read_git_head_sha).unwrap_or_default();
     let hint = if repo_root.is_some() { "git_source" } else { "source_zip" };
@@ -1038,7 +1078,11 @@ pub fn apply_cloud_update(options: &ApplyUpdateOptions) -> UpdateApplyResult {
     let Ok(_guard) = apply_update_mutex().try_lock() else {
         return UpdateApplyResult::err(current_app_version(), &target_str, "已有更新任务正在进行中，请稍候".into());
     };
-    let check = check_for_updates(&options.data_dir, options.force_check);
+    let check = if options.allow_source_build {
+        check_with_source_fallback(&options.data_dir, options.force_check)
+    } else {
+        check_for_updates(&options.data_dir, options.force_check)
+    };
     if !check.ok { return UpdateApplyResult::err(&check.current_version, &target_str, check.error); }
     if !options.force_reinstall && !check.has_any_cloud_update() {
         return UpdateApplyResult::ok(
@@ -1054,6 +1098,8 @@ pub fn apply_cloud_update(options: &ApplyUpdateOptions) -> UpdateApplyResult {
     }
     let res = if check.source == UpdateSource::GitHubRelease && !check.asset_url.is_empty() && is_allowed_download_url(&check.asset_url) {
         apply_release_binary_with(&check, &run_stage, &target_exe, default_download_file)
+    } else if !options.allow_source_build {
+        Err("Windows 程序尚未就绪，请稍后重试。".into())
     } else if let Some(repo) = detect_git_repo_root(Some(&target_exe), options.source_dir_override.as_deref()) {
         apply_git_source_rebuild(&check, &repo, &options.data_dir, &target_exe)
     } else {
@@ -1282,6 +1328,41 @@ mod tests {
         let parsed = parse_sha256sums(&sums, "rust-clip-windows-x86_64.exe").unwrap();
         assert_eq!((parsed.as_str(), verify_file_sha256(&file, &parsed).unwrap().as_str()), (digest.as_str(), digest.as_str()));
         assert!(verify_file_sha256(&file, &"f".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn customer_update_ignores_source_cache_and_never_fetches_main() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ApplyUpdateOptions::new(dir.path()).allow_source_build);
+        let cached = sample_check(UpdateSource::MainBranch, "", "", "git_source");
+        write_cache_atomic(dir.path(), &cached);
+        for status in [404, 403, 429, 500, 200] {
+            let result = check_release_with(dir.path(), false, "0.1.0", 1000, |url, _| {
+                assert_eq!(url, RELEASE_LATEST_API_URL);
+                Ok(HttpResponse { status, body: "invalid".into() })
+            });
+            assert!(!result.ok && !result.has_any_cloud_update());
+            assert!(!result.error.contains("cargo"));
+        }
+    }
+
+    #[test]
+    fn customer_update_requires_exe_and_checksum_before_offering_install() {
+        let dir = tempfile::tempdir().unwrap();
+        for (exe, sums) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut assets = vec![];
+            if exe { assets.push(serde_json::json!({"name":"rust-clip-windows-x86_64.exe","browser_download_url":ASSET_URL})); }
+            if sums { assets.push(serde_json::json!({"name":"SHA256SUMS.txt","browser_download_url":SUMS_URL})); }
+            let body = serde_json::json!({"tag_name":"v0.2.0","assets":assets}).to_string();
+            let result = check_release_with(dir.path(), true, "0.1.0", 1000, |url, _| {
+                assert_eq!(url, RELEASE_LATEST_API_URL);
+                Ok(HttpResponse { status: 200, body: body.clone() })
+            });
+            assert_eq!(result.has_any_cloud_update(), exe && sums);
+            assert_eq!(result.has_windows_release(), exe && sums);
+        }
+        let cached = check_release_with(dir.path(), false, "0.1.0", 1100, |_, _| panic!("cache miss"));
+        assert!(cached.from_cache && cached.has_windows_release());
     }
 
     #[test]

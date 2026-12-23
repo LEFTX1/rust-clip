@@ -20,7 +20,7 @@ pub(super) struct UpdaterState {
 
 impl UpdaterState {
     pub fn new(data_dir: &Path) -> Self {
-        let cached = load_cached_update_status(data_dir);
+        let cached = cached_release(data_dir);
         let notes_expanded = cached.as_ref().is_some_and(|c| c.has_any_cloud_update() && !c.release_notes.trim().is_empty());
         Self { status: cached, checking: false, applying: false, notes_expanded, status_hint: None, last_error: None, last_stale_probe: None }
     }
@@ -45,8 +45,8 @@ fn format_asset_mb(bytes: u64) -> String {
     else { format!("{bytes} B") }
 }
 
-fn install_hint_label(hint: &str) -> &'static str {
-    match hint { "release_binary" => "预编译直装", "git_source" => "Git 源码热编译", "source_zip" => "源码包编译", _ => "云端同步" }
+fn cached_release(dir: &Path) -> Option<UpdateCheckResult> {
+    load_cached_update_status(dir).filter(|r| r.has_windows_release() && r.current_version == current_app_version())
 }
 
 fn open_github_url_safe(raw_url: &str) {
@@ -64,8 +64,8 @@ impl ClipboardPopup {
         let data_dir = self.engine.data_dir().to_path_buf();
         let probe = cx.background_executor().spawn(async move {
             let stale = is_update_cache_stale(&data_dir);
-            let cached = (!stale).then(|| load_cached_update_status(&data_dir)).flatten();
-            (stale, cached)
+            let cached = (!stale).then(|| cached_release(&data_dir)).flatten();
+            (cached.is_none(), cached)
         });
         cx.spawn(async move |this, cx| {
             let (stale, cached) = probe.await;
@@ -104,7 +104,7 @@ impl ClipboardPopup {
                 } else {
                     let err = result.error.clone();
                     v.updater.last_error = Some(err.clone());
-                    if v.updater.status.is_none() { v.updater.status = Some(result); }
+                    v.updater.status = Some(result);
                     if notify_toast { v.set_toast(err, true, cx); } else { cx.notify(); }
                 }
             });
@@ -113,14 +113,9 @@ impl ClipboardPopup {
 
     pub(super) fn trigger_cloud_update(&mut self, cx: &mut Context<Self>) {
         if self.updater.applying || self.updater.checking { return; }
-        let mode_hint = self.updater.status.as_ref().map_or("release_binary", |s| s.install_hint.as_str());
         self.updater.applying = true;
         self.updater.last_error = None;
-        self.updater.status_hint = Some(if mode_hint == "release_binary" {
-            "正在下载预编译包并校验 SHA-256…"
-        } else {
-            "正在拉取云端源码并重新编译（请稍候）…"
-        }.to_string());
+        self.updater.status_hint = Some("正在下载 Windows 版并校验 SHA-256…".to_string());
         cx.notify();
         let data_dir = self.engine.data_dir().to_path_buf();
         let task = cx.background_executor().spawn(async move {
@@ -191,7 +186,7 @@ impl ClipboardPopup {
         let meta_line = if let Some(hint) = &u.status_hint { hint.clone() }
             else if let Some(s) = st.filter(|s| s.ok) {
                 let src = match s.source { UpdateSource::GitHubRelease => "GitHub Release", UpdateSource::MainBranch => "main 分支" };
-                let (checked, mode, sz) = (format_checked_clock(s.checked_at_ms), install_hint_label(&s.install_hint), format_asset_mb(s.asset_size));
+                let (checked, mode, sz) = (format_checked_clock(s.checked_at_ms), "预编译直装", format_asset_mb(s.asset_size));
                 if !sz.is_empty() { format!("{src} · {mode} ({sz}) · 上次检查 {checked}") }
                 else if !s.short_remote_sha().is_empty() { format!("{src} ({}) · {mode} · 上次检查 {checked}", s.short_remote_sha()) }
                 else { format!("{src} · {mode} · 上次检查 {checked}") }
@@ -213,7 +208,10 @@ impl ClipboardPopup {
             card = card.child(ui::surface(theme.danger_soft, theme.danger, 7.).w_full().px(px(8.)).py(px(5.5))
                 .flex().flex_row().items_start().gap(px(5.))
                 .child(ui::ico("icons/alert.svg", 12., theme.danger).flex_shrink_0().mt(px(1.5)))
-                .child(ui::txt(err.clone(), 10., theme.danger).min_w_0().flex_1().line_height(px(14.5))));
+                .child(ui::txt(err.clone(), 10., theme.danger).min_w_0().flex_1().line_height(px(14.5)))
+                .child(div().id("upd-manual").cursor_pointer().text_size(px(11.)).text_color(theme.accent)
+                    .on_click(|_, _, _| open_github_url_safe("https://github.com/LEFTX1/rust-clip/releases/latest"))
+                    .child("下载 Windows 版")));
         }
         if let Some(notes) = notes_text {
             let expanded = u.notes_expanded;

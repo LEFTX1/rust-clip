@@ -66,6 +66,7 @@ pub(super) struct QuickLoginBundle {
     pub staged_at_ms: i64, pub pasted_user: bool, pub pasted_pass: bool, pub pasted_totp: bool, pub pasted_email_otp: bool,
     pub email_otp_code: Option<String>, pub email_otp_received_ms: i64, pub email_otp_subject: String,
     pub email_otp_cursor: Option<i64>, pub email_otp_baseline_cursor: Option<i64>, pub email_otp_baseline_code: Option<String>,
+    pub email_otp_baseline_msg_id: Option<String>, pub email_otp_baseline_received_ms: i64,
     pub email_otp_baseline_captured: bool, pub email_otp_is_fresh: bool, pub email_otp_auto_copied: bool,
     pub email_otp_polling: bool, pub email_otp_poll_count: u32, pub email_otp_error: Option<String>,
     pub email_otp_stopped: bool, pub expires_at: Instant,
@@ -76,6 +77,7 @@ impl Drop for QuickLoginBundle {
         for s in [&mut self.password, &mut self.totp_secret, &mut self.extra_link] { scrub_ram_string(s); }
         if let Some(ref mut c) = self.email_otp_code { scrub_ram_string(c); }
         if let Some(ref mut b) = self.email_otp_baseline_code { scrub_ram_string(b); }
+        if let Some(ref mut m) = self.email_otp_baseline_msg_id { scrub_ram_string(m); }
     }
 }
 
@@ -107,6 +109,7 @@ pub(super) struct AccountsState {
     pub page: AccountsPage, pub revealed: Option<(String, Instant)>, pub quota: QuotaViewState,
     pub quick_login: Option<QuickLoginBundle>, pub list_state: gpui::ListState,
     pub auto_submit: bool,
+    pub auto_login_browser: Option<clip_core::LoginBrowserMode>,
     auto_login: Option<clip_core::AutoLoginHandle>,
     auto_login_status: Option<clip_core::AutoLoginStatus>,
     auto_login_done_at: Option<Instant>,
@@ -123,7 +126,7 @@ pub(super) struct AccountsState {
 }
 
 impl AccountsState {
-    pub(super) fn new(theme: Theme, cx: &mut Context<ClipboardPopup>) -> Self {
+    pub(super) fn new(theme: Theme, auto_login_browser: Option<clip_core::LoginBrowserMode>, cx: &mut Context<ClipboardPopup>) -> Self {
         let mk = |id, aria, ph, masked, cx: &mut Context<ClipboardPopup>| cx.new(|cx| {
             let mut inp = SearchInput::new_with_id(id, aria, ph, theme, cx);
             if masked { inp.set_masked(true, cx); }
@@ -134,6 +137,7 @@ impl AccountsState {
             revealed: None, quota: QuotaViewState::default(), quick_login: None,
             list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
             auto_submit: true,
+            auto_login_browser,
             auto_login: None, auto_login_status: None, auto_login_done_at: None,
             auto_login_notified_done: false, auto_login_epoch: 0, auto_login_task: None,
             vault_epoch: 0, quick_login_epoch: 0, quick_login_task: None, email_otp_task: None,
@@ -403,10 +407,17 @@ impl ClipboardPopup {
                     let fresh = if !ql.email_otp_baseline_captured {
                         ql.email_otp_baseline_captured = true;
                         let arrived = otp.received_at_ms > 0 && otp.received_at_ms >= ql.staged_at_ms.saturating_sub(25_000);
-                        if !arrived { ql.email_otp_baseline_cursor = otp.cursor; ql.email_otp_baseline_code = Some(otp.code.clone()); }
+                        if !arrived {
+                            ql.email_otp_baseline_cursor = otp.cursor;
+                            ql.email_otp_baseline_code = Some(otp.code.clone());
+                            ql.email_otp_baseline_msg_id = otp.message_id.clone();
+                            ql.email_otp_baseline_received_ms = otp.received_at_ms;
+                        }
                         arrived
                     } else {
                         (otp.cursor.is_some() && otp.cursor != ql.email_otp_baseline_cursor)
+                            || (otp.message_id.is_some() && otp.message_id != ql.email_otp_baseline_msg_id)
+                            || (ql.email_otp_baseline_received_ms > 0 && otp.received_at_ms > ql.email_otp_baseline_received_ms)
                             || (otp.received_at_ms > 0 && otp.received_at_ms >= ql.staged_at_ms.saturating_sub(25_000))
                             || ql.email_otp_baseline_code.as_deref() != Some(otp.code.as_str())
                     };
@@ -479,6 +490,7 @@ impl ClipboardPopup {
             pasted_user: false, pasted_pass: false, pasted_totp: false, pasted_email_otp: false,
             email_otp_code: None, email_otp_received_ms: 0, email_otp_subject: String::new(),
             email_otp_cursor: None, email_otp_baseline_cursor: None, email_otp_baseline_code: None,
+            email_otp_baseline_msg_id: None, email_otp_baseline_received_ms: 0,
             email_otp_baseline_captured: false, email_otp_is_fresh: false, email_otp_auto_copied: false,
             email_otp_polling: has_link, email_otp_poll_count: 0, email_otp_error: None, email_otp_stopped: false,
             expires_at: Instant::now() + Duration::from_secs(QUICK_LOGIN_TTL_SECS),
@@ -547,6 +559,11 @@ impl ClipboardPopup {
         if let Some(prev) = self.accounts.auto_login.take() {
             prev.cancel();
         }
+        let browser_mode = self.effective_auto_login_browser();
+        let profile_dir = browser_mode
+            .is_persistent()
+            .then(|| clip_core::account_login_profile_dir(self.engine.data_dir(), &entry.user))
+            .flatten();
         let req = clip_core::AutoLoginRequest {
             oauth_url,
             account_label: display_label,
@@ -555,6 +572,8 @@ impl ClipboardPopup {
             totp_secret: entry.second.clone(),
             email_otp_link: entry.extra_link.clone(),
             auto_submit: self.accounts.auto_submit,
+            browser_mode: Some(browser_mode),
+            profile_dir,
         };
         let handle = match clip_core::start_auto_login(req) {
             Ok(h) => h,
@@ -580,7 +599,7 @@ impl ClipboardPopup {
         } else {
             self.leave_accounts_session(window, cx);
             self.refresh_list_with_cx(cx);
-            self.set_toast("已打开无痕窗口，正在自动填表切号…", false, cx);
+            self.set_toast(format!("已打开{}窗口，正在自动切号…", browser_mode.as_str()), false, cx);
         }
     }
 
@@ -594,6 +613,35 @@ impl ClipboardPopup {
             st.auto_submit = next;
         }
         cx.notify();
+    }
+
+    pub(super) fn effective_auto_login_browser(&self) -> clip_core::LoginBrowserMode {
+        self.accounts.auto_login_browser.unwrap_or_else(|| {
+            static DEFAULT_MODE: std::sync::OnceLock<clip_core::LoginBrowserMode> = std::sync::OnceLock::new();
+            *DEFAULT_MODE.get_or_init(|| {
+                if clip_core::find_browser_kind(clip_core::BrowserKind::Chrome).is_some() {
+                    clip_core::LoginBrowserMode::ChromeProfile
+                } else {
+                    clip_core::LoginBrowserMode::EdgeInPrivate
+                }
+            })
+        })
+    }
+
+    pub(super) fn set_auto_login_browser(&mut self, mode: clip_core::LoginBrowserMode, cx: &mut Context<Self>) {
+        let kind = mode.browser_kind();
+        if clip_core::find_browser_kind(kind).is_none() {
+            return self.set_toast(format!("未检测到 {} 浏览器，请先安装", kind.short_label()), true, cx);
+        }
+        self.accounts.auto_login_browser = Some(mode);
+        let key = mode.config_key().to_string();
+        self.engine.update_config(|c| c.auto_login_browser = key);
+        let detail = if mode.is_persistent() {
+            "切号已切换为 Chrome 专属配置（按账号保留可信设备态，免重复验码）".to_string()
+        } else {
+            format!("切号浏览器已切换为 {}", mode.as_str())
+        };
+        self.set_toast(detail, false, cx);
     }
 
     fn stop_auto_login(&mut self, cx: &mut Context<Self>) {
@@ -627,6 +675,7 @@ impl ClipboardPopup {
                 let status = handle.status();
                 let changed = v.accounts.auto_login_status.as_ref() != Some(&status);
                 let is_done = status.stage == clip_core::AutoLoginStage::Done;
+                let is_failed = status.stage == clip_core::AutoLoginStage::Failed;
                 let terminal = matches!(
                     status.stage,
                     clip_core::AutoLoginStage::Done
@@ -649,8 +698,18 @@ impl ClipboardPopup {
                     if v.visible { cx.notify(); }
                     return false;
                 } else if terminal && !is_done {
+                    let fail_msg = (is_failed && !v.accounts.auto_login_notified_done)
+                        .then(|| {
+                            v.accounts.auto_login_notified_done = true;
+                            v.accounts.auto_login_status.as_ref().map(|s| s.message.clone())
+                        })
+                        .flatten();
                     v.accounts.auto_login_task = None;
-                    if v.visible { cx.notify(); }
+                    if let Some(msg) = fail_msg {
+                        v.set_toast(msg, true, cx);
+                    } else if v.visible {
+                        cx.notify();
+                    }
                     return false;
                 } else if (changed || v.accounts.auto_login_status.as_ref().is_some_and(|s| s.active))
                     && v.visible && v.active_tab == ActiveTab::All
@@ -937,8 +996,14 @@ impl ClipboardPopup {
             let next: Vec<_> = vault.items.iter().filter(|e| e.id != id).cloned().collect();
             if let Err(e) = vault.save(next) { return self.set_toast(format!("删除失败：{e}"), true, cx); }
         }
-        if let Some(pid) = removed.as_ref().and_then(quota_plugin_for_entry) {
-            let _ = clip_core::delete_quota_account(&AccountsVault::quota_dir(self.engine.data_dir()), pid, &removed.unwrap().user);
+        if let Some(ref entry) = removed {
+            if let Some(pid) = quota_plugin_for_entry(entry) {
+                let _ = clip_core::delete_quota_account(&AccountsVault::quota_dir(self.engine.data_dir()), pid, &entry.user);
+            }
+            let (data_dir, email) = (self.engine.data_dir().to_path_buf(), entry.user.clone());
+            cx.background_executor().spawn(async move {
+                let _ = clip_core::remove_account_login_profile(&data_dir, &email);
+            }).detach();
         }
         self.accounts.quota.bump_vault_ver();
         self.reload_quota_dashboard_fast(cx);

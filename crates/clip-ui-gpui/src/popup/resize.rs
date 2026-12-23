@@ -67,6 +67,15 @@ pub(super) struct WindowDrag { _task: gpui::Task<()>, saved_size: Option<[u32; 2
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct SelectionFrame { normal: RectI32, expanded: RectI32, bar_px: i32 }
 impl SelectionFrame {
+    // Expanding the image selection tray must not grow back over the focused composer.
+    fn available_area(normal: RectI32, mut work: RectI32, input: Option<RectI32>) -> RectI32 {
+        if let Some(input) = input && normal.left < input.right && normal.right > input.left {
+            if normal.bottom <= input.top { work.bottom = work.bottom.min(normal.bottom); }
+            if normal.top >= input.bottom { work.top = work.top.max(normal.top); }
+        }
+        work
+    }
+
     const ROWS: f32 = 3.;
     const ROW_OVERHEAD: f32 = 60.;
     const PANEL_OVERHEAD: f32 = 93.;
@@ -98,17 +107,18 @@ impl ClipboardPopup {
         } else { 0 };
         if target_bar_px != previous.map_or(0, |f| f.bar_px) {
             cx.spawn(async move |popup, cx| {
-                let Ok(Some(hwnd)) = popup.update(cx, |v, cx| {
+                let Ok(Some((hwnd, input))) = popup.update(cx, |v, cx| {
                     if !v.visible || v.open_gen != generation || v.window_drag.is_some()
                         || v.preview_image.is_some() || v.selection_frame != previous
                         || (target_bar_px == 0 && v.selection_bar_visible()) { return None; }
                     if target_bar_px > 0 && let Some(frame) = v.selection_frame.as_mut() {
                         frame.bar_px = target_bar_px; v.list_state.remeasure(); cx.notify(); return None;
                     }
-                    v.hwnd_raw
+                    v.hwnd_raw.map(|hwnd| (hwnd, v.input_bounds))
                 }) else { return; };
                 let (Some(cur), Some((work, dpi))) = (query_hwnd_screen_rect(hwnd), monitor_work_area_for_hwnd(hwnd)) else { return; };
                 let normal = previous.map_or(cur, |f| f.restore(cur));
+                let work = SelectionFrame::available_area(normal, work, input);
                 let next = (target_bar_px > 0).then(|| SelectionFrame::fit(normal, target_bar_px, work, dpi.max(96) as f32 / 96.));
                 let rect = next.map_or(normal, |f| f.expanded);
                 if rect != cur && set_popup_client_rect(hwnd, rect.left, rect.top, rect.width(), rect.height()).is_err() { return; }
@@ -250,6 +260,18 @@ mod tests {
             assert!(needed <= f.expanded.height() as f32 + 0.01 && (needed - f.expanded.height() as f32).abs() < 1.);
             assert_eq!(f.restore(f.expanded), normal);
         }
+    }
+
+    #[test]
+    fn image_selection_does_not_expand_over_the_composer() {
+        let work = RectI32 { left: 0, top: 0, right: 1357, bottom: 694 };
+        let normal = RectI32 { left: 478, top: 10, right: 840, bottom: 440 };
+        let input = RectI32 { left: 291, top: 450, right: 1027, bottom: 678 };
+        let area = SelectionFrame::available_area(normal, work, Some(input));
+        let frame = SelectionFrame::fit(normal, 84, area, 1.);
+        assert!(frame.expanded.bottom <= input.top - 10);
+        assert_eq!(frame.restore(frame.expanded), normal);
+        assert_eq!(SelectionFrame::available_area(normal, work, None), work);
     }
 
     #[test]

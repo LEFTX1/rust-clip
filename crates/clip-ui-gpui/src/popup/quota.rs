@@ -516,6 +516,12 @@ impl ClipboardPopup {
                 return self.set_toast(format!("移除额度记录失败：{e}"), true, cx);
             }
         }
+        if let Some(em) = email {
+            let data_dir = self.engine.data_dir().to_path_buf();
+            cx.background_executor().spawn(async move {
+                let _ = clip_core::remove_account_login_profile(&data_dir, &em);
+            }).detach();
+        }
         self.reload_quota_dashboard_fast(cx);
         self.set_toast(format!("已删除账号「{display_label}」"), false, cx);
     }
@@ -1055,13 +1061,47 @@ impl ClipboardPopup {
                 if show_mode {
                     let on = self.accounts.auto_submit;
                     let (bg, fg) = if on { (theme.accent_soft, theme.accent) } else { (theme.emerald_soft, theme.emerald) };
-                    pad(ui::row_between(6.)
-                        .child(sync_txt)
-                        .child(ui::btn(("q-auto-sub", *panel_idx), 18., 6., bg, theme.card_hover, rgba(0x00000000), fg)
-                            .flex_shrink_0().rounded(px(4.5)).text_size(px(9.5)).font_weight(gpui::FontWeight::MEDIUM)
-                            .tooltip(tooltip("切号模式：自动继续（模拟回车） / 仅填表（手动继续，更低风控）", theme))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_submit(cx)))
-                            .child(if on { "切号: 自动继续" } else { "切号: 仅填表" }))
+                    let mode = self.effective_auto_login_browser();
+                    let browser_chip = |id: (&'static str, usize), target: clip_core::LoginBrowserMode, cx: &mut Context<Self>| {
+                        let active = mode == target;
+                        let tip = match target {
+                            clip_core::LoginBrowserMode::ChromeProfile => "Chrome 专属独立配置（每账号隔离持久化，首次登录后保留可信设备态，后续切号免重复收验证码）",
+                            clip_core::LoginBrowserMode::ChromeIncognito => "Chrome 无痕窗口（每次全新会话，不留登录态，可避开受控 Edge）",
+                            clip_core::LoginBrowserMode::EdgeInPrivate => "Edge 无痕窗口（每次全新会话，不留登录态）",
+                        };
+                        let (active_bg, active_fg) = if target.is_persistent() {
+                            (theme.emerald_soft, theme.emerald)
+                        } else {
+                            (theme.sky_soft, theme.sky)
+                        };
+                        ui::btn(
+                            id,
+                            16.,
+                            5.,
+                            if active { active_bg } else { rgba(0x00000000) },
+                            theme.card_hover,
+                            rgba(0x00000000),
+                            if active { active_fg } else { theme.text_muted },
+                        )
+                        .rounded(px(3.5))
+                        .text_size(px(9.5))
+                        .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
+                        .tooltip(tooltip(tip, theme))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_auto_login_browser(target, cx)))
+                        .child(target.short_label())
+                    };
+                    pad(ui::row_between(5.)
+                        .child(sync_txt.flex_1().min_w_0().overflow_hidden().whitespace_nowrap())
+                        .child(ui::row(4.).flex_shrink_0()
+                            .child(ui::row(1.).p(px(1.)).rounded(px(5.)).bg(theme.panel_bg).border_1().border_color(theme.border)
+                                .child(browser_chip(("q-br-prof", *panel_idx), clip_core::LoginBrowserMode::ChromeProfile, cx))
+                                .child(browser_chip(("q-br-chrome", *panel_idx), clip_core::LoginBrowserMode::ChromeIncognito, cx))
+                                .child(browser_chip(("q-br-edge", *panel_idx), clip_core::LoginBrowserMode::EdgeInPrivate, cx)))
+                            .child(ui::btn(("q-auto-sub", *panel_idx), 18., 5.5, bg, theme.card_hover, rgba(0x00000000), fg)
+                                .flex_shrink_0().rounded(px(4.5)).text_size(px(9.5)).font_weight(gpui::FontWeight::MEDIUM)
+                                .tooltip(tooltip("切号模式：自动继续（模拟回车） / 仅填表（手动继续，更低风控）", theme))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_submit(cx)))
+                                .child(if on { "自动继续" } else { "仅填表" })))
                         .into_any_element(), 5.)
                 } else {
                     pad(sync_txt.into_any_element(), 5.)

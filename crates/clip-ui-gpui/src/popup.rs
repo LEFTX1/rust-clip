@@ -28,7 +28,7 @@ use clip_store::{
     TransformKind, decode_jwt_preview, expand_snippet_variables, suggested_transforms_for,
 };
 use multiselect::{ImageAction, MergeSeparator};
-use clip_win32::caret::{compute_popup_position, detect_caret_anchor};
+use clip_win32::caret::{compute_popup_rect, detect_caret_anchor};
 use clip_win32::dwm::{
     configure_popup_hwnd, hide_popup_hwnd, hwnd_from_window_handle, query_hwnd_screen_rect,
     restore_foreground_hwnd, show_popup_hwnd, trim_working_set,
@@ -174,6 +174,7 @@ pub struct ClipboardPopup {
     tab_slide_dir: f32,
     multi_select: bool,
     selection_frame: Option<resize::SelectionFrame>,
+    input_bounds: Option<clip_win32::RectI32>,
     ctrl_tap_armed: bool,
     selected_order: Vec<i64>,
     selection_cache: Option<multiselect::SelectionCache>,
@@ -257,7 +258,8 @@ impl ClipboardPopup {
         }
         let search_input = cx.new(|cx| SearchInput::new("搜关键词 / 拼音(hyjy) / 橙色 色号 / 金额 >1000 / 昨天 微信", theme, cx));
         let custom_sep_input = cx.new(|cx| SearchInput::new_with_id("custom-sep-input", "自定义分隔符", "输入分隔符（如 | 或 \\n---\\n）", theme, cx));
-        let accounts = AccountsState::new(theme, cx);
+        let auto_browser = clip_core::LoginBrowserMode::from_config_str(&cfg.auto_login_browser);
+        let accounts = AccountsState::new(theme, auto_browser, cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&search_input, window, |this, _, ev: &SearchQueryChanged, _, cx| {
                 if !this.visible || !this.search_open || this.search_query == ev.0 { return; }
@@ -344,7 +346,7 @@ impl ClipboardPopup {
             clear_deadline: None, _subscriptions: subscriptions, active_tab: ActiveTab::All,
             feed_filter: FeedFilter::default(), filter_open: false, media_filter: None, expanded: None,
             folds: motion::Folds::default(), feed_cache_key: None, feed_dirty: true, tab_slide_dir: 1.,
-            multi_select: !selected_order.is_empty(), selection_frame: None, ctrl_tap_armed: false,
+            multi_select: !selected_order.is_empty(), selection_frame: None, input_bounds: None, ctrl_tap_armed: false,
             selected_order, selection_cache: None, selection_dirty: true, last_multi_anchor: None,
             selection_scroll: None, attachment_press: None, image_action: ImageAction::Idle,
             merge_panel_open: false, batch_more: false, long_page: None, long_gen: 0, capturing: false,
@@ -494,7 +496,7 @@ impl ClipboardPopup {
         self.search_open = false; self.folds = motion::Folds::default();
         self.settings_open = false; self.security_open = false; self.more_open = false;
         self.editor = None; self.take_preview(cx); self.preview_saved_rect = None;
-        self.selection_frame = None; self.window_drag = None;
+        self.selection_frame = None; self.input_bounds = None; self.window_drag = None;
         if !self.multi_select || matches!(self.active_tab, ActiveTab::Accounts | ActiveTab::Snippets) { self.active_tab = ActiveTab::All; }
         self.cancel_quota_bar_drag();
         self.leave_accounts_session(window, cx);
@@ -550,10 +552,14 @@ impl ClipboardPopup {
                 let Ok(Some(activate)) = this.update_in(cx, |v, _, _| (v.visible && v.open_gen == generation).then(|| v.focus.is_activated())) else { return; };
                 let anchor = detect_caret_anchor();
                 let (w, h) = resize::fit_size(saved_size, anchor.monitor_work_area, anchor.dpi);
-                let (x, y) = compute_popup_position(&anchor, w, h);
-                let shown = show_popup_hwnd(hwnd, x, y, w, h, activate);
+                let rect = compute_popup_rect(&anchor, w, h);
+                let shown = show_popup_hwnd(hwnd, rect.left, rect.top, rect.width(), rect.height(), activate);
                 let _ = this.update_in(cx, |v, win, cx| {
-                    if shown.is_ok() { v.sync_outside_click_watch(Some((x, y, x + w, y + h))); win.refresh(); }
+                    if shown.is_ok() {
+                        v.input_bounds = anchor.input_box;
+                        v.sync_outside_click_watch(Some((rect.left, rect.top, rect.right, rect.bottom)));
+                        win.refresh();
+                    }
                     else { v.hide_popup_with_reason(HideReason::ExternalDismiss, win, cx); }
                 });
             }).detach();

@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub follow_system_accent: bool,
     pub mcp_enabled: bool,
     pub mcp_include_sensitive: bool,
+    /// Preferred browser mode for auto-switch login: "auto" | "chrome_profile" | "chrome" | "edge".
+    pub auto_login_browser: String,
 }
 
 impl Default for AppConfig {
@@ -57,6 +59,7 @@ impl Default for AppConfig {
             follow_system_accent: true,
             mcp_enabled: false,
             mcp_include_sensitive: false,
+            auto_login_browser: "auto".into(),
         }
     }
 }
@@ -118,10 +121,12 @@ mod popup_size_tests {
         fs::write(AppConfig::config_path(dir.path()), r#"{"capture_paused":true}"#).unwrap();
         let mut cfg = AppConfig::load_or_default(dir.path());
         assert_eq!((cfg.popup_size, cfg.scroll_speed), (None, 2));
-        (cfg.scroll_speed, cfg.popup_size) = (4, Some([452, 810]));
+        assert_eq!(cfg.auto_login_browser, "auto");
+        (cfg.scroll_speed, cfg.popup_size, cfg.auto_login_browser) = (4, Some([452, 810]), "chrome".into());
         cfg.save(dir.path()).unwrap();
         let restored = AppConfig::load_or_default(dir.path());
         assert!(restored.capture_paused);
         assert_eq!((restored.scroll_speed, restored.popup_size), (4, Some([452, 810])));
+        assert_eq!(restored.auto_login_browser, "chrome");
     }
 }

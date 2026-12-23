@@ -221,12 +221,16 @@ fn print_quota_dashboard_json(dash: &clip_core::QuotaDashboard) {
 fn run_update_cli(data_dir: &Path, args: &[String]) {
     match args.first().map_or("check", String::as_str) {
         "check" => {
-            let res = check_for_updates(data_dir, !args.iter().any(|a| a == "--cached"));
+            let force = !args.iter().any(|a| a == "--cached");
+            let res = if args.iter().any(|a| a == "--allow-source") {
+                clip_core::updater::check_with_source_fallback(data_dir, force)
+            } else { check_for_updates(data_dir, force) };
             print_json!(&res);
             if !res.ok { std::process::exit(1); }
         }
         "apply" => {
             let mut opts = ApplyUpdateOptions::new(data_dir);
+            opts.allow_source_build = args.iter().any(|a| a == "--allow-source");
             opts.force_check = true;
             opts.force_reinstall = args.iter().any(|a| a == "--force");
             opts.relaunch = false; // Relaunch below AFTER graceful IPC stop of any live daemon.
@@ -265,8 +269,9 @@ fn print_help() {
            rust-clip policy status          查看自启与 Windows 原生剪贴板策略\n\
            rust-clip policy disable-win     关闭系统原生 Win+V 历史收集\n\
            rust-clip policy restore-win     无损还原系统原生 Win+V 历史收集\n\
-           rust-clip update check           检查 GitHub 最新版本 / 主干提交状态\n\
-           rust-clip update apply           拉取云端更新并原子替换当前程序（保留本地数据）",
+           rust-clip update check           检查 Windows 正式版更新\n\
+           rust-clip update apply           校验并安装 Windows 正式版（保留本地数据）\n\
+           开发者可显式添加 --allow-source 允许退回源码编译",
         env!("CARGO_PKG_VERSION")
     );
 }

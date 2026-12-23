@@ -19,7 +19,15 @@
 
 ---
 
-## 一句话发送给 Antigravity 安装它 · One-Prompt Install
+## Windows 10 / 11 x64 下载安装
+
+**[下载已编译的 Windows 版 ZIP](https://github.com/LEFTX1/rust-clip/releases/latest/download/rust-clip-windows-x86_64.zip)** · [单独下载 EXE](https://github.com/LEFTX1/rust-clip/releases/latest/download/rust-clip-windows-x86_64.exe)
+
+解压到固定文件夹，双击 `rust-clip.exe`，按 **Win + V** 打开。无需安装 Rust、Cargo、Git 或 Visual Studio。
+
+已有用户可在 **设置 → 检查更新 → 一键拉取更新** 升级。若旧版仍提示缺少 Cargo，请先从托盘退出旧版，备份旧程序，再把 ZIP 内的 `rust-clip.exe` 放到原安装位置并启动。保留原有的 `%LOCALAPPDATA%\rust-clip` 数据目录。
+
+## 开发者从源码安装 · One-Prompt Source Build
 
 打开 **Google Antigravity** / **Codex** / **Claude Code** 对话框，直接把下面这句话发给它，自动完成拉取源码、编译原生 Rust + GPUI 二进制并以托盘模式启动：
 
@@ -105,14 +113,14 @@ cargo build --release --locked -p clip-app
 
 | Module · 模块 | Highlights · 核心亮点 |
 | :--- | :--- |
-| **原生 `Win+V` 零抢焦点浮窗与自由缩放** | 单进程常驻托盘，支持 `Win+V` 秒级唤起与**防遮挡聊天框智能定位**：12 ms 超时保护的单次 UIA + `GetGUIThreadInfo` 实时识别聚焦输入框，优先贴合输入框**上方**展开（顶部输入框自动改在**下方**，侧边栏不足时避让至右/左侧），非输入场景下保持指针在浮窗左侧（+10 逻辑 px，右侧靠边自动左翻）并对齐首条卡片（~152 逻辑 px）；采用真正 Win32 非激活浮窗（`WS_EX_NOACTIVATE` + `MA_NOACTIVATE` + `SW_SHOWNOACTIVATE`），打开浮窗、切换标签或点击卡片粘贴时**绝不抢占目标编辑器 / 浏览器 / 微信 / QQ 光标焦点**，并在非激活态下完整支持键盘导航；按 `Ctrl+F` 或点击搜索/账号/设置输入框时按需激活前台原生中文输入法（IME），`Esc` 或关闭后自动恢复 `WS_EX_NOACTIVATE` 并还回原窗口焦点。支持 Fluent 2 Acrylic/Mica/纯色玻璃背景、四边自由调尺寸（`Shift` 锁纵横比）与多显示器 DPI 独立适配。 |
+| **原生 `Win+V` 零抢焦点浮窗与自由缩放** | 单进程常驻托盘，支持 `Win+V` 秒级唤起与**防遮挡聊天框智能定位**：12 ms 超时保护的单次 UIA + `GetGUIThreadInfo` 实时识别聚焦输入框，以含图片附件的输入框外框为准，在**正上方居中**展开，空间不足时临时缩短浮窗或避让至下方、侧面，未聚焦输入框时，浮窗的水平中心对准鼠标，纵向对齐首条卡片（约 152 逻辑 px），靠近屏幕边缘时自动移入工作区；采用真正 Win32 非激活浮窗（`WS_EX_NOACTIVATE` + `MA_NOACTIVATE` + `SW_SHOWNOACTIVATE`），打开浮窗、切换标签或点击卡片粘贴时**绝不抢占目标编辑器 / 浏览器 / 微信 / QQ 光标焦点**，并在非激活态下完整支持键盘导航；按 `Ctrl+F` 或点击搜索/账号/设置输入框时按需激活前台原生中文输入法（IME），`Esc` 或关闭后自动恢复 `WS_EX_NOACTIVATE` 并还回原窗口焦点。支持 Fluent 2 Acrylic/Mica/纯色玻璃背景、四边自由调尺寸（`Shift` 锁纵横比）与多显示器 DPI 独立适配。 |
 | **微秒级混合存储与人格化智能检索** | SQLite WAL + FTS5 `trigram` + 常驻内存倒排索引（50,000 条模拟记录常见词约 **`3.9 µs`**、拼音/语义实体低至 **`0.12–0.76 µs`**、置顶列表约 **`0.5–0.6 µs`**）；内置纯 Rust 简体中文拼音与首字母索引（覆盖 6,770 个汉字，支持 `hyjy`/`baoxiao`/`jt`/`wx`）、格式化工整数字与金额区间（`12800` 匹配 `¥12,800.50`、`>1000`、`100..500`、`>1.5万`）、手机尾号（`5678`）、语义实体（`代码`/`sql`/`json`/`ip`/`报错`/`金额`/`手机`/`色号`/`横图`/`4k`）、HSL 感知色系（`橙色 色号`/`暖色`）、带智能文本回退的应用别名（`设计`/`文档`/`浏览器`/`微信`）、丰富自然时间（`刚才`/`半小时内`/`今天上午`/`近3天`/`周一`）、零结果容错模糊匹配、搜索快捷筛选条与脱敏匹配原因标签。BLAKE3 + Zstd 内容寻址对象仓（CAS）自动去重并后台快照小文件。 |
 | **智能分类与临时过滤** | 内置「全部 / 账号 / 置顶 / 图片与文件 / 保险箱」，图片与文件支持 12 种细分筛选（图片、文件、文档、PDF、表格、演示、视频、音频、压缩包、代码等），支持在「全部」视图中一键临时隐藏文字/图片/文件，顶部菜单与工具栏顺序可自由定制。 |
 | **多选、分阶段混排合并粘贴与依次粘贴** | 轻按 `Ctrl`、`Ctrl+M` 或长按卡片 0.32s 进入多选，支持按住划选与滚轮连续勾选、批量编号另存为；**升级分阶段异构合并粘贴（Merge Paste）与依次粘贴（Paste Stack）**，支持纯文本、多图、**文字 + 图片**、**文字 + 文件 + 图片** 任意顺序混选组合，针对 `Chromium/Edge`、`Electron/Antigravity/Codex`、`WeChat`、`QQ` 与 `Explorer` 自动适配分阶段投递策略、延迟渲染跨阶段消费同步、无焦点丢失快速粘贴以及无痕粘贴原剪贴板跨步骤保留与恢复；仍支持整组拖拽与带引号上传路径复制。 |
 | **原生滚动长截图与多图拼长图** | 内置纯 Win32 `longshot` 滚动长截图引擎与多截图智能拼长图（`Smart / Fit / Original` 重叠行特征匹配），支持引导线、交互式精确裁剪与分块 GPU 大图预览。 |
 | **加密本机账号库与动态 2FA** | 独立加密存储于 `accounts.v1`（默认 Windows DPAPI 当前用户自动解锁，可选叠加 600,000 轮 PBKDF2-HMAC-SHA256 主密码），**零常驻内存、离开即清零 RAM**；支持多格式粘贴导入、Edge/Chrome 密码 CSV 定向匹配、RFC 6238 动态 TOTP 验证码与 **仅驻留内存的 `Win+V` 顶部三合一快速登录条**。 |
 | **热插拔多账号额度插件** | 内置原生 `Codex`（`codex app-server --stdio`）与 `Antigravity`（`agy usage --json`）双窗（`5h` + `1w`）热插拔额度监控插件，并兼容自定义静态 `*.quota.json` 快照；支持周限隔离、最早解锁时间排序、手动标记周限排除与最佳接力账号推荐。 |
-| **云端版本检查与原子级自更新** | 设置页内置更新卡片、更新日志预览与顶部更新徽标（6 小时静默缓存检查 + 手动「检查更新」/「一键拉取更新」），同时提供 `rust-clip update check` / `apply` CLI 子命令；请求严格锁定 `https://api.github.com/repos/LEFTX1/rust-clip` 与 GitHub 官方下载域名（自动兼容代理），预编译包强制校验 `SHA256SUMS.txt` 与 PE 魔数后以 `.old` 原子热替换重启（启动自动清理旧 `.old`），或安全检出干净 Git/源码包编译更新并完整保留 `%LOCALAPPDATA%\rust-clip` 数据。 |
+| **云端版本检查与自更新** | 设置页和默认命令行更新只使用 GitHub Release 的 Windows EXE，校验 SHA-256 和 PE 文件头后替换程序。若正式版暂时不可用，可稍后重试或手动下载。仅开发者显式使用 `--allow-source` 时允许回退到源码构建。 |
 | **智能文本变换、文件绝对路径、粘贴队列与只读 MCP** | URL 追踪参数清理、HTML → Markdown、JSON 格式化、Windows ↔ WSL 路径互转、**文件条目一键粘贴/复制绝对路径（含带引号、正斜杠 `/`、WSL 路径与多选路径合贴）**、JWT 离线解码、色卡预览；内存级连续粘贴队列（Paste Stack）；默认关闭的本地只读 MCP Server，强制隔离保险箱与独立账号库并自动脱敏敏感凭证。 |
 
 <details>
@@ -172,7 +180,7 @@ cargo build --release --locked -p clip-app
 
 | 快捷键 / 操作 | 功能说明 |
 | :--- | :--- |
-| `Win + V` | 以非激活模式唤起或隐藏 RustClip 浮窗（优先贴合当前聊天/输入框上方、其次下方或左右侧避让展开，非输入区指针居左对齐首条卡片），保留当前编辑器 / 浏览器 / 聊天框光标焦点（可在设置中关闭接管） |
+| `Win + V` | 以非激活模式唤起或隐藏 RustClip 浮窗（优先在当前输入框及附件上方居中，空间不足时缩短或换边避让，未聚焦输入框时鼠标对准浮窗水平中心和首条卡片），保留当前编辑器 / 浏览器 / 聊天框光标焦点（可在设置中关闭接管） |
 | `Enter` / 单击卡片 | 零焦点丢失快速粘贴或恢复目标窗口并粘贴到原位置（支持多选分阶段混排合并；焦点失效时降级为仅复制） |
 | `Shift + Enter` | 以纯文本格式粘贴（选中文件/多文件条目时直接粘贴完整绝对路径） |
 | `Ctrl` 轻按 / `Ctrl + M` | 进入或退出多选模式（也支持长按卡片 0.32s / `Ctrl + 点击`） |
@@ -212,8 +220,9 @@ rust-clip stack-pop              # 弹出并粘贴 Paste Stack 下一项
 rust-clip policy status          # 查看开机自启与 Windows 原生 Win+V 策略
 rust-clip policy disable-win     # 通过 HKCU 关闭系统原生剪贴板历史（无损可恢复）
 rust-clip policy restore-win     # 无损恢复系统原生剪贴板历史
-rust-clip update check [--cached]              # 检查 GitHub 最新 Release / main 分支更新（严格 HTTPS 只读）
-rust-clip update apply [--force] [--no-relaunch] # 拉取 Release（强制校验 SHA-256）或安全重编并原子替换当前程序
+rust-clip update check [--cached]              # 检查 Windows 正式版
+rust-clip update apply [--force] [--no-relaunch] # 校验并安装已编译的 EXE
+rust-clip update apply --allow-source          # 开发者可选，允许回退到源码构建
 rust-clip mcp [--allow-mcp]      # 启动本地只读 MCP stdio Server
 rust-clip quit                   # 优雅退出常驻进程
 ```
