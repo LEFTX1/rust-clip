@@ -5,7 +5,7 @@ use clip_core::{
     AccountsVault, AppConfig, ApplyUpdateOptions, CoreEngine, ImportLayout, IpcCommand,
     UpdateInstallMethod, apply_cloud_update, check_for_updates, cleanup_stale_old_binary,
     compute_totp_now, install_quota_plugin, load_quota_dashboard, merge_accounts,
-    parse_import_detailed, reclassify_accounts, refresh_quota_plugins, run_mcp_stdio,
+    parse_import_detailed, reclassify_accounts, refresh_quota_plugins, run_mcp_stdio_with_options,
     set_quota_plugin_enabled, spawn_relaunch_after_update, try_send_command_sync,
     uninstall_quota_plugin,
 };
@@ -34,7 +34,14 @@ fn wait_pipe_gone(tries: u32) {
 fn dispatch_cli(data_dir: &Path, pos: &[String]) -> bool {
     let Some(cmd) = pos.first().map(String::as_str) else { return false; };
     if cmd == "mcp" {
-        ok(run_mcp_stdio(data_dir, pos.iter().any(|a| a == "--allow-mcp")), "rust-clip mcp error");
+        ok(
+            run_mcp_stdio_with_options(
+                data_dir,
+                pos.iter().any(|a| a == "--allow-mcp"),
+                pos.iter().any(|a| a == "--allow-switch"),
+            ),
+            "rust-clip mcp error",
+        );
         return true;
     }
     let ipc = match cmd {
@@ -265,7 +272,7 @@ fn print_help() {
            rust-clip status                 查询运行状态与存储/去重遥测\n\
            rust-clip stack-pop              顺序弹出 Paste Stack 下一条并粘贴\n\
            rust-clip quit                   优雅退出常驻进程\n\
-           rust-clip mcp [--allow-mcp]      以只读 stdio 模式启动本地 MCP Server\n\
+           rust-clip mcp [--allow-mcp] [--allow-switch]  启动本地 MCP Server（只读剪贴板 + 额度面板 + 可选无凭证泄露切号）\n\
            rust-clip policy status          查看自启与 Windows 原生剪贴板策略\n\
            rust-clip policy disable-win     关闭系统原生 Win+V 历史收集\n\
            rust-clip policy restore-win     无损还原系统原生 Win+V 历史收集\n\

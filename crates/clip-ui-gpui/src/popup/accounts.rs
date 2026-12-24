@@ -560,6 +560,9 @@ impl ClipboardPopup {
             prev.cancel();
         }
         let browser_mode = self.effective_auto_login_browser();
+        let corner = clip_core::LoginWindowCorner::from_config_str(&self.engine.config().auto_login_window_corner)
+            .unwrap_or(clip_core::LoginWindowCorner::TopRight);
+        clip_core::set_login_window_corner(corner);
         let profile_dir = browser_mode
             .is_persistent()
             .then(|| clip_core::account_login_profile_dir(self.engine.data_dir(), &entry.user))
@@ -581,6 +584,7 @@ impl ClipboardPopup {
         };
         let init_status = handle.status();
         self.reset_quick_login_tasks();
+        self.engine.set_auto_login_handle(Some(handle.clone()));
         self.accounts.auto_login = Some(handle);
         self.accounts.auto_login_status = Some(init_status);
         self.accounts.auto_login_done_at = None;
@@ -648,12 +652,43 @@ impl ClipboardPopup {
         if let Some(handle) = self.accounts.auto_login.take() {
             handle.cancel();
         }
+        self.engine.set_auto_login_handle(None);
         self.accounts.auto_login_status = None;
         self.accounts.auto_login_done_at = None;
         self.accounts.auto_login_notified_done = false;
         self.accounts.auto_login_epoch = self.accounts.auto_login_epoch.wrapping_add(1);
         self.accounts.auto_login_task = None;
         cx.notify();
+    }
+
+    pub(super) fn sync_auto_login_from_engine(&mut self, needs_desktop_prep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(handle) = self.engine.auto_login_handle() else {
+            self.accounts.auto_login = None;
+            self.accounts.auto_login_status = None;
+            self.accounts.auto_login_done_at = None;
+            self.accounts.auto_login_notified_done = false;
+            self.accounts.auto_login_epoch = self.accounts.auto_login_epoch.wrapping_add(1);
+            self.accounts.auto_login_task = None;
+            if self.visible { cx.notify(); }
+            return;
+        };
+        let init_status = handle.status();
+        self.reset_quick_login_tasks();
+        self.accounts.auto_login = Some(handle);
+        self.accounts.auto_login_status = Some(init_status);
+        self.accounts.auto_login_done_at = None;
+        self.accounts.auto_login_notified_done = false;
+        self.accounts.auto_login_epoch = self.accounts.auto_login_epoch.wrapping_add(1);
+        self.accounts.auto_login_task = None;
+        self.active_tab = ActiveTab::All;
+        self.view_gen = self.view_gen.wrapping_add(1);
+        self.ensure_auto_login_ticker(cx);
+        if needs_desktop_prep && self.visible {
+            self.hide_popup_with_reason(HideReason::ExternalDismiss, window, cx);
+        } else if self.visible {
+            self.leave_accounts_session(window, cx);
+            self.refresh_list_with_cx(cx);
+        }
     }
 
     fn ensure_auto_login_ticker(&mut self, cx: &mut Context<Self>) {

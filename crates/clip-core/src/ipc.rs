@@ -9,6 +9,18 @@ pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\RustClip.Control.v1";
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Ping, ShowPopup, HidePopup, TogglePopup, PasteStackPop, Status, Quit,
+    AutoLoginStatus,
+    StartCodexSwitch {
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        browser_mode: Option<String>,
+        #[serde(default)]
+        auto_submit: Option<bool>,
+        #[serde(default)]
+        window_corner: Option<String>,
+    },
+    CancelCodexSwitch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

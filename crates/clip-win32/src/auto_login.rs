@@ -13,6 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -41,12 +42,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LCONTROL,
     VK_RETURN, IsWindowEnabled, VK_SPACE,
 };
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor,
     GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-    WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    IsWindowVisible, IsZoomed, PostMessageW, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -153,6 +156,153 @@ impl LoginBrowserMode {
             "edge" | "msedge" | "edge_inprivate" => Some(Self::EdgeInPrivate),
             _ => None,
         }
+    }
+}
+
+/// Preferred screen corner & compact size policy for auto-switch login browser windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginWindowCorner {
+    TopRight,
+    TopLeft,
+    Off,
+}
+
+impl LoginWindowCorner {
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::TopRight => "top_right",
+            Self::TopLeft => "top_left",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top_right" | "top-right" | "right" | "tr" => Some(Self::TopRight),
+            "top_left" | "top-left" | "left" | "tl" => Some(Self::TopLeft),
+            "off" | "none" | "default" | "keep" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::TopRight => 0,
+            Self::TopLeft => 1,
+            Self::Off => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TopLeft,
+            2 => Self::Off,
+            _ => Self::TopRight,
+        }
+    }
+}
+
+static PREFERRED_LOGIN_CORNER: AtomicU8 = AtomicU8::new(0); // TopRight by default
+
+pub fn set_login_window_corner(corner: LoginWindowCorner) {
+    PREFERRED_LOGIN_CORNER.store(corner.to_u8(), Ordering::Release);
+}
+
+pub fn login_window_corner() -> LoginWindowCorner {
+    LoginWindowCorner::from_u8(PREFERRED_LOGIN_CORNER.load(Ordering::Acquire))
+}
+
+// Minimum usable outer size for OpenAI OAuth (`auth.openai.com`) inside desktop Chrome/Edge.
+// Chrome clamps outer width around ~500 DIP; 500x560 keeps email/password/OTP/consent usable without scrolling.
+const COMPACT_LOGIN_DIP_W: i32 = 500;
+const COMPACT_LOGIN_DIP_H: i32 = 560;
+
+fn compute_compact_bounds_for_work_area(
+    work: [i32; 4],
+    dpi: u32,
+    corner: LoginWindowCorner,
+) -> Option<[i32; 4]> {
+    if corner == LoginWindowCorner::Off {
+        return None;
+    }
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let work_w = (work[2] - work[0]).max(320);
+    let work_h = (work[3] - work[1]).max(240);
+    let w = ((COMPACT_LOGIN_DIP_W as f64 * scale).round() as i32).clamp(320, work_w);
+    let h = ((COMPACT_LOGIN_DIP_H as f64 * scale).round() as i32).clamp(240, work_h);
+    let x = match corner {
+        LoginWindowCorner::TopRight => work[2] - w,
+        LoginWindowCorner::TopLeft => work[0],
+        LoginWindowCorner::Off => return None,
+    };
+    let y = work[1];
+    Some([x, y, w, h])
+}
+
+/// Compute `(x, y, width, height)` in screen pixels for the primary monitor work area.
+pub fn compact_login_browser_bounds(corner: LoginWindowCorner) -> Option<[i32; 4]> {
+    if corner == LoginWindowCorner::Off {
+        return None;
+    }
+    let mut rc = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut rc as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    compute_compact_bounds_for_work_area([rc.left, rc.top, rc.right, rc.bottom], dpi, corner)
+}
+
+fn append_compact_window_args(cmd: &mut Command, corner: LoginWindowCorner) {
+    if let Some([x, y, w, h]) = compact_login_browser_bounds(corner) {
+        cmd.arg(format!("--window-size={w},{h}"))
+            .arg(format!("--window-position={x},{y}"));
+    }
+}
+
+/// Resize & anchor a newly launched login browser window into its compact corner bounds.
+/// Only call on a brand-new window (never on pre-existing user browser windows).
+pub fn place_login_browser_compact(hwnd_raw: isize, corner: LoginWindowCorner) -> bool {
+    let Some([x, y, w, h]) = compact_login_browser_bounds(corner) else {
+        return false;
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut cur = RECT::default();
+        if GetWindowRect(hwnd, &mut cur).is_ok() {
+            let cw = cur.right - cur.left;
+            let ch = cur.bottom - cur.top;
+            if (cur.left - x).abs() <= 8
+                && (cur.top - y).abs() <= 8
+                && (cw - w).abs() <= 16
+                && (ch - h).abs() <= 16
+            {
+                return true;
+            }
+        }
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        .is_ok()
     }
 }
 
@@ -496,11 +646,13 @@ pub fn launch_login_browser(
     let exe = find_browser_kind(BrowserKind::Chrome).ok_or_else(|| {
         Win32Error::InvalidArg("未找到 Google Chrome 浏览器，请先安装或切换为 Edge 无痕".into())
     })?;
-    let child = Command::new(exe)
-        .arg(format!("--user-data-dir={}", dir.display()))
+    let mut cmd = Command::new(exe);
+    cmd.arg(format!("--user-data-dir={}", dir.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg("--new-window")
+        .arg("--new-window");
+    append_compact_window_args(&mut cmd, login_window_corner());
+    let child = cmd
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -535,9 +687,9 @@ pub fn launch_inprivate_browser_preferred(url: &str, preferred: Option<BrowserKi
     if let Some(profile_dir) = find_existing_browser_profile_dir(kind) {
         cmd.arg(format!("--profile-directory={profile_dir}"));
     }
+    cmd.arg(flag).arg("--new-window");
+    append_compact_window_args(&mut cmd, login_window_corner());
     let child = cmd
-        .arg(flag)
-        .arg("--new-window")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2935,6 +3087,7 @@ pub fn focus_login_browser(before_hwnds: &[isize], preferred: Option<BrowserKind
         .or_else(|| now.iter().copied().find(|&h| !before_hwnds.contains(&h)));
 
     if let Some(hwnd_raw) = new_target {
+        let _ = place_login_browser_compact(hwnd_raw, login_window_corner());
         let _ = bring_hwnd_to_foreground_with_retry(HWND(hwnd_raw as *mut _));
         return Some(hwnd_raw);
     }
@@ -3077,6 +3230,26 @@ mod tests {
         assert_eq!(LoginBrowserMode::from_config_str("edge"), Some(LoginBrowserMode::EdgeInPrivate));
         assert_eq!(LoginBrowserMode::from_config_str("auto"), None);
         assert!(LoginBrowserMode::ChromeProfile.is_persistent());
+        assert_eq!(
+            compute_compact_bounds_for_work_area([0, 0, 1920, 1032], 96, LoginWindowCorner::TopRight),
+            Some([1420, 0, 500, 560])
+        );
+        assert_eq!(
+            compute_compact_bounds_for_work_area([0, 0, 1920, 1032], 96, LoginWindowCorner::TopLeft),
+            Some([0, 0, 500, 560])
+        );
+        assert_eq!(
+            compute_compact_bounds_for_work_area([0, 0, 1920, 1032], 144, LoginWindowCorner::TopRight),
+            Some([1170, 0, 750, 840])
+        );
+        assert_eq!(
+            compute_compact_bounds_for_work_area([0, 0, 480, 400], 96, LoginWindowCorner::TopLeft),
+            Some([0, 0, 480, 400])
+        );
+        assert_eq!(
+            compute_compact_bounds_for_work_area([0, 0, 1920, 1032], 96, LoginWindowCorner::Off),
+            None
+        );
         assert!(!LoginBrowserMode::ChromeIncognito.is_persistent());
         let tmp = std::env::temp_dir().join(format!("rust_clip_prof_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

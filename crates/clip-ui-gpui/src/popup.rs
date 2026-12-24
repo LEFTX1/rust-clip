@@ -460,6 +460,7 @@ impl ClipboardPopup {
                     }
                 }
                 CoreEvent::PasteStackChanged { .. } => { self.refresh_paste_stack_cache(); cx.notify(); }
+                CoreEvent::SyncAutoLogin { needs_desktop_prep } => self.sync_auto_login_from_engine(needs_desktop_prep, window, cx),
                 CoreEvent::Toast { message, is_warning } => self.set_toast(message, is_warning, cx),
                 CoreEvent::Quit => { set_outside_click_watch(false, None); set_popup_key_capture(false); cx.quit(); }
             },

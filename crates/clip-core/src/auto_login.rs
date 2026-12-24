@@ -32,8 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub use clip_win32::auto_login::{
-    BrowserKind, LoginBrowserMode, find_browser_kind, find_inprivate_browser_preferred,
-    is_allowed_openai_oauth_url,
+    BrowserKind, LoginBrowserMode, LoginWindowCorner, find_browser_kind,
+    find_inprivate_browser_preferred, is_allowed_openai_oauth_url, login_window_corner,
+    set_login_window_corner,
 };
 
 /// Deterministic, privacy-preserving per-account Chrome profile directory under
@@ -96,7 +97,8 @@ fn jitter_ms(min: u64, max: u64) -> u64 {
     min + (raw % (max - min + 1))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AutoLoginStage {
     PreparingDesktop,
     Launching,
@@ -115,7 +117,7 @@ pub enum AutoLoginStage {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AutoLoginStatus {
     pub active: bool,
     pub stage: AutoLoginStage,
@@ -166,6 +168,7 @@ impl Drop for AutoLoginRequest {
     }
 }
 
+#[derive(Clone)]
 pub struct AutoLoginHandle {
     cancel: Arc<AtomicBool>,
     auto_submit: Arc<AtomicBool>,

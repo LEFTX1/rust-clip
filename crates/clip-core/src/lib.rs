@@ -41,7 +41,7 @@ pub use engine::{
     CoreEngine, CoreError, CoreEvent, LiveSystemServices, MergeResult, Result, Win32DpapiProtector,
 };
 pub use ipc::{CONTROL_PIPE_NAME, IpcCommand, IpcResponse, try_send_command_sync};
-pub use mcp::{handle_mcp_request, run_mcp_stdio};
+pub use mcp::{handle_mcp_request, handle_mcp_request_with_options, run_mcp_stdio, run_mcp_stdio_with_options};
 pub use paste_stack::{PasteStack, PasteStackEntry};
 pub use updater::{
     ApplyUpdateOptions, RELEASES_HTML_URL, REPO_HTML_URL, REPO_SLUG, SemVer, UpdateApplyResult,

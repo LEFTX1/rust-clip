@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "clip-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "clip-core",
  "clip-ui-gpui",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "clip-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "clip-store",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "clip-store"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "argon2",
  "blake3",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "clip-ui-gpui"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-channel",
  "chrono",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "clip-win32"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "crossbeam-channel",
  "image",

@@ -113,6 +113,7 @@ impl ClipboardIo for Win32ClipboardIo {
 pub enum CoreEvent {
     TogglePopup, ShowPopup, HidePopup, HistoryChanged,
     PasteStackChanged { len: usize },
+    SyncAutoLogin { needs_desktop_prep: bool },
     Toast { message: String, is_warning: bool },
     Quit,
 }
@@ -213,6 +214,7 @@ pub struct CoreEngine {
     snapshot_generation: Arc<AtomicU64>,
     last_external_target: RwLock<Option<WindowSnapshot>>,
     recent_self_writes: Mutex<VecDeque<RecentSelfWrite>>,
+    auto_login: Mutex<Option<crate::auto_login::AutoLoginHandle>>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -267,7 +269,9 @@ impl CoreEngine {
             snapshots, snapshot_generation, data_dir, store, config: RwLock::new(config),
             paste_stack: PasteStack::new(), paste_driver, clipboard_io, event_tx, event_rx,
             ingest_counter: AtomicU64::new(0), last_external_target: RwLock::new(None),
-            recent_self_writes: Mutex::new(VecDeque::with_capacity(12)), runtime,
+            recent_self_writes: Mutex::new(VecDeque::with_capacity(12)),
+            auto_login: Mutex::new(None),
+            runtime,
         }))
     }
 
@@ -456,6 +460,32 @@ impl CoreEngine {
                     Err(e) => IpcResponse::err(e.to_string()),
                 }
             }
+            IpcCommand::AutoLoginStatus => {
+                let data = match self.auto_login_status() {
+                    Some(st) => serde_json::json!({ "has_session": true, "status": st }),
+                    None => serde_json::json!({ "has_session": false, "status": serde_json::Value::Null }),
+                };
+                IpcResponse { ok: true, message: "ok".into(), data: Some(data) }
+            }
+            IpcCommand::StartCodexSwitch { account, browser_mode, auto_submit, window_corner } => {
+                match self.start_codex_switch(
+                    account.as_deref(),
+                    browser_mode.as_deref(),
+                    auto_submit,
+                    window_corner.as_deref(),
+                ) {
+                    Ok(data) => IpcResponse { ok: true, message: "started".into(), data: Some(data) },
+                    Err(e) => IpcResponse::err(e),
+                }
+            }
+            IpcCommand::CancelCodexSwitch => {
+                let cancelled = self.cancel_auto_login();
+                IpcResponse {
+                    ok: true,
+                    message: if cancelled { "cancelled" } else { "idle" }.into(),
+                    data: Some(serde_json::json!({ "cancelled": cancelled })),
+                }
+            }
             IpcCommand::Status => {
                 let (stats, cfg) = (self.store.stats().unwrap_or_default(), self.config());
                 let acct = clip_win32::clipboard::accounts_active();
@@ -470,10 +500,199 @@ impl CoreEngine {
                         "file_snapshot_budget_mb": cfg.file_snapshot_budget_mb,
                         "paste_stack_mode": cfg.paste_stack_mode, "paste_stack_len": self.paste_stack.len(),
                         "stealth_paste": cfg.stealth_paste, "mcp_enabled": cfg.mcp_enabled,
+                        "mcp_allow_account_switch": cfg.mcp_allow_account_switch,
+                        "auto_login_window_corner": cfg.auto_login_window_corner,
+                        "auto_login_active": self.auto_login_status().is_some_and(|s| s.active),
                     })),
                 }
             }
         }
+    }
+
+    pub fn set_auto_login_handle(&self, handle: Option<crate::auto_login::AutoLoginHandle>) {
+        *self.auto_login.lock() = handle;
+    }
+
+    pub fn auto_login_handle(&self) -> Option<crate::auto_login::AutoLoginHandle> {
+        self.auto_login.lock().clone()
+    }
+
+    pub fn auto_login_status(&self) -> Option<crate::auto_login::AutoLoginStatus> {
+        self.auto_login.lock().as_ref().map(|h| h.status())
+    }
+
+    pub fn cancel_auto_login(&self) -> bool {
+        let prev = self.auto_login.lock().take();
+        if let Some(h) = prev {
+            h.cancel();
+            self.emit(CoreEvent::SyncAutoLogin { needs_desktop_prep: false });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Match a Codex quota card against an `AccountEntry` without exposing secrets.
+    pub fn find_codex_entry_matches(
+        items: &[crate::accounts::AccountEntry],
+        card: &crate::quota_plugins::QuotaAccountCard,
+    ) -> Option<usize> {
+        let belongs_codex = |e: &crate::accounts::AccountEntry| -> bool {
+            let site_l = e.site.to_ascii_lowercase();
+            e.provider.eq_ignore_ascii_case("Codex")
+                || e.site.eq_ignore_ascii_case("Codex")
+                || site_l.contains("openai")
+                || site_l.contains("chatgpt")
+        };
+        items.iter().position(|e| belongs_codex(e) && e.user.eq_ignore_ascii_case(&card.email)).or_else(|| {
+            items.iter().position(|e| {
+                belongs_codex(e)
+                    && (e.alias.eq_ignore_ascii_case(&card.display_name)
+                        || e.user.split('@').next().is_some_and(|l| l.eq_ignore_ascii_case(&card.display_name)))
+            })
+        })
+    }
+
+    /// Trigger anti-bot-safe Codex auto-switch using the encrypted vault purely in-memory.
+    /// Credentials never cross IPC or MCP boundaries.
+    pub fn start_codex_switch(
+        &self,
+        account: Option<&str>,
+        browser_mode: Option<&str>,
+        auto_submit: Option<bool>,
+        window_corner: Option<&str>,
+    ) -> std::result::Result<serde_json::Value, String> {
+        use crate::accounts::AccountsVault;
+        use crate::auto_login::{
+            AutoLoginRequest, LoginBrowserMode, LoginWindowCorner, find_browser_kind,
+            is_allowed_openai_oauth_url, set_login_window_corner, start_auto_login,
+        };
+        use crate::quota_plugins::{QuotaAccountCard, load_quota_dashboard};
+
+        let cfg = self.config();
+        let corner = window_corner
+            .and_then(LoginWindowCorner::from_config_str)
+            .or_else(|| LoginWindowCorner::from_config_str(&cfg.auto_login_window_corner))
+            .unwrap_or(LoginWindowCorner::TopRight);
+        set_login_window_corner(corner);
+
+        let mode = browser_mode
+            .and_then(LoginBrowserMode::from_config_str)
+            .or_else(|| LoginBrowserMode::from_config_str(&cfg.auto_login_browser))
+            .unwrap_or_else(|| {
+                if find_browser_kind(crate::auto_login::BrowserKind::Chrome).is_some() {
+                    LoginBrowserMode::ChromeProfile
+                } else {
+                    LoginBrowserMode::EdgeInPrivate
+                }
+            });
+
+        let qdir = AccountsVault::quota_dir(&self.data_dir);
+        let dash = load_quota_dashboard(&qdir);
+        let panel = dash
+            .panels
+            .iter()
+            .find(|p| p.plugin_id == "codex" || p.provider.eq_ignore_ascii_case("Codex"))
+            .ok_or_else(|| "未找到 Codex 额度面板".to_string())?;
+
+        let mut vault = AccountsVault::new(&AccountsVault::open_dir(&self.data_dir))
+            .map_err(|e| format!("初始化账号库失败：{e}"))?;
+        vault.auto_open().map_err(|e| format!("自动打开账号库失败：{e}"))?;
+
+        let all_cards: Vec<&QuotaAccountCard> = panel
+            .active_accounts
+            .iter()
+            .chain(panel.limited_accounts.iter())
+            .collect();
+
+        let wanted_raw = account.map(str::trim).unwrap_or("");
+        let card: &QuotaAccountCard = if wanted_raw.is_empty() || wanted_raw.eq_ignore_ascii_case("recommended") {
+            panel
+                .recommended
+                .as_deref()
+                .and_then(|rec| {
+                    panel.active_accounts.iter().find(|c| {
+                        (c.display_name.eq_ignore_ascii_case(rec) || c.email.eq_ignore_ascii_case(rec))
+                            && Self::find_codex_entry_matches(&vault.items, c)
+                                .is_some_and(|i| !vault.items[i].password.is_empty())
+                    })
+                })
+                .or_else(|| {
+                    panel.active_accounts.iter().find(|c| {
+                        !c.is_current
+                            && c.win_5h.as_ref().is_some_and(|w| w.remaining_pct > 0.5)
+                            && c.win_1w.as_ref().is_none_or(|w| w.remaining_pct > 0.5)
+                            && Self::find_codex_entry_matches(&vault.items, c)
+                                .is_some_and(|i| !vault.items[i].password.is_empty())
+                    })
+                })
+                .ok_or_else(|| "当前没有可自动切号的可用 Codex 账号".to_string())?
+        } else {
+            let needle = wanted_raw.to_ascii_lowercase();
+            all_cards
+                .iter()
+                .copied()
+                .find(|c| c.display_name.eq_ignore_ascii_case(wanted_raw) || c.email.eq_ignore_ascii_case(wanted_raw))
+                .or_else(|| {
+                    all_cards.iter().copied().find(|c| {
+                        c.display_name.to_ascii_lowercase().contains(&needle)
+                            || c.email.to_ascii_lowercase().contains(&needle)
+                    })
+                })
+                .ok_or_else(|| format!("未在 Codex 额度列表中找到账号：{wanted_raw}"))?
+        };
+
+        let idx = Self::find_codex_entry_matches(&vault.items, card)
+            .ok_or_else(|| format!("账号 {} 尚未绑定到本机账号库", card.display_name))?;
+        let entry = &vault.items[idx];
+        if entry.password.is_empty() {
+            return Err(format!("账号 {} 未保存密码，无法自动切号", card.display_name));
+        }
+
+        let clip_url = clip_win32::clipboard::read_clipboard_plain_text_raw(256 * 1024)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>')).trim().to_string())
+            .unwrap_or_default();
+        let oauth_url = is_allowed_openai_oauth_url(&clip_url).then_some(clip_url);
+        let needs_desktop_prep = oauth_url.is_none();
+        let profile_dir = mode
+            .is_persistent()
+            .then(|| crate::auto_login::account_login_profile_dir(&self.data_dir, &entry.user))
+            .flatten();
+        let submit = auto_submit.unwrap_or(true);
+        let display_label = format!("Codex · {}", card.display_name);
+
+        let req = AutoLoginRequest {
+            oauth_url,
+            account_label: display_label.clone(),
+            email: entry.user.clone(),
+            password: entry.password.clone(),
+            totp_secret: entry.second.clone(),
+            email_otp_link: entry.extra_link.clone(),
+            auto_submit: submit,
+            browser_mode: Some(mode),
+            profile_dir,
+        };
+        drop(vault); // Immediately zero vaulted credentials before starting thread.
+
+        if let Some(prev) = self.auto_login.lock().take() {
+            prev.cancel();
+        }
+        let handle = start_auto_login(req).map_err(|e| format!("无法启动自动切号：{e}"))?;
+        let init_status = handle.status();
+        *self.auto_login.lock() = Some(handle);
+        self.emit(CoreEvent::SyncAutoLogin { needs_desktop_prep });
+
+        Ok(serde_json::json!({
+            "account_label": display_label,
+            "account": card.display_name,
+            "browser_mode": mode.config_key(),
+            "window_corner": corner.config_key(),
+            "auto_submit": submit,
+            "needs_desktop_prep": needs_desktop_prep,
+            "status": init_status,
+        }))
     }
 
     /// Process a captured clipboard snapshot through privacy firewall, dedup, hybrid storage, and backups.

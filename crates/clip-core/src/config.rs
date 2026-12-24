@@ -28,8 +28,12 @@ pub struct AppConfig {
     pub follow_system_accent: bool,
     pub mcp_enabled: bool,
     pub mcp_include_sensitive: bool,
+    /// Allow MCP clients to trigger Codex auto-switch login without exposing any credentials.
+    pub mcp_allow_account_switch: bool,
     /// Preferred browser mode for auto-switch login: "auto" | "chrome_profile" | "chrome" | "edge".
     pub auto_login_browser: String,
+    /// Compact corner placement for auto-switch login browser windows: "top_right" | "top_left" | "off".
+    pub auto_login_window_corner: String,
 }
 
 impl Default for AppConfig {
@@ -59,7 +63,9 @@ impl Default for AppConfig {
             follow_system_accent: true,
             mcp_enabled: false,
             mcp_include_sensitive: false,
+            mcp_allow_account_switch: false,
             auto_login_browser: "auto".into(),
+            auto_login_window_corner: "top_right".into(),
         }
     }
 }

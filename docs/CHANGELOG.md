@@ -13,6 +13,14 @@ All notable changes to **RustClip** are documented in this file.
 - **Check-for-Updates, Cloud Pull Self-Update & GitHub Release Workflow**: Added `clip-core/src/updater.rs`, `clip-ui-gpui/src/popup/updater.rs`, CLI commands (`rust-clip update check [--cached]` and `rust-clip update apply [--force] [--no-relaunch]`), and `.github/workflows/release.yml` (`rust-clip-windows-x86_64.exe`/`.zip` + `SHA256SUMS.txt`). Enforces strict `LEFTX1/rust-clip` HTTPS & redirect allowlists, mandatory pure-Rust FIPS 180-4 SHA-256 verification when `SHA256SUMS.txt` exists, PE `MZ` validation, atomic `.old` swap + startup cleanup, and safe git/source-zip rebuilds while strictly preserving `%LOCALAPPDATA%\rust-clip` data.
 - **Quota & Account Vault Visual Showcase**: Added isolated synthetic `quota_preview` example and Dark/Light screenshots (`docs/assets/preview-quota-dark.png`, `docs/assets/preview-quota-light.png`) in `README.md`.
 
+## [0.1.3] - 2026-12-25
+
+- 新增本地 MCP 额度查询与状态工具（`list_quota_accounts`、`refresh_quota`、`get_switch_status`），返回脱敏后的 5h/1w 剩余额度、重置时间、推荐账号及是否可自动切号标识，绝不返回密码、令牌、2FA 密钥或验证码链接。
+- 新增可选的受控 Codex 自动切号 MCP 工具（`switch_codex_account`、`cancel_codex_switch`）及后台 IPC 控制命令，并支持通过 `SyncAutoLogin` 同步弹窗状态。默认关闭，需在 `config.json` 设置 `mcp_allow_account_switch: true` 或启动时传 `--allow-switch` 才可调用；凭证仅在 RustClip 进程内存中使用，不经 IPC 或 MCP 传输。
+- 自动切号登录浏览器窗口新增紧凑角落贴边布局（`auto_login_window_corner`，支持 `top_right` / `top_left` / `off`，默认右上角，按系统 DPI 缩放约 `500×560` DIP）。
+
+Windows 10 / 11 x64 用户可下载 `rust-clip-windows-x86_64.zip` 解压运行，或下载独立的 `rust-clip-windows-x86_64.exe`。已有用户可在设置中检查更新。
+
 ## [0.1.2] - 2026-12-24
 
 - 修复 Chrome 登录完成后仍留着标签页的问题。桌面端收到登录结果后，RustClip 会识别原生「打开 ChatGPT」提示，取消多余的提示并重新核对登录页。即使保存密码气泡还在，窗口标题也不会被误判为弹窗。程序不会替你保存密码或授予打开应用的权限。
